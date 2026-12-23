@@ -1,148 +1,65 @@
-"""Super Admin -> Product signed-webhook data endpoint (Phase 2, product side).
+"""Super Admin -> Product signed webhook (product side).
 
-Super Admin no longer opens a MySQL connection into this product's tenant
-database. Instead it sends a signed HTTPS GET to::
+Super Admin never opens a MySQL connection into this product's database, and it
+does not sign into the product's panels. It reads and changes the data itself by
+sending signed HTTPS requests here::
 
-    /api/v1/webhooks/super-admin/data/<resource>
+    GET    /api/v1/webhooks/super-admin/data/summary                  counts + totals
+    GET    /api/v1/webhooks/super-admin/data/<dataset>                one page of rows
+    POST   /api/v1/webhooks/super-admin/data/<dataset>                create a record
+    GET    /api/v1/webhooks/super-admin/data/<dataset>/<id>           one full record
+    PATCH  /api/v1/webhooks/super-admin/data/<dataset>/<id>           change fields
+    DELETE /api/v1/webhooks/super-admin/data/<dataset>/<id>           delete it
+    POST   /api/v1/webhooks/super-admin/data/<dataset>/<id>/actions/<action>
 
-This module verifies that signature (proving the request came from Super Admin and
-was not tampered with), then reads **this product's own** database and returns the
-exact JSON shapes the Super Admin console expects — the same shapes produced by
-``product_data_summary`` / ``product_dataset`` in
-``super_admin/api/tenants/views.py``.
+Every request is verified against Super Admin's public key (RSA-PSS over the
+method, path, query string, timestamp, nonce and a hash of the body) before
+anything is read. A write is also checked against a nonce store, so a captured
+request cannot be replayed inside the signature's time window.
 
-``<resource>`` is either ``summary`` (counts + aggregates) or a dataset key from
-``_DATASETS`` (paginated rows). ``_DATASETS`` mirrors the Super Admin whitelist
-column-for-column so the two sides cannot drift; secret columns (password hashes,
-2FA secrets) are never selected.
+What each dataset holds, how a write is validated and what each action does
+lives in ``core/super_admin_data.py``.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime
-from decimal import Decimal
+import json
+import logging
+import secrets
+from datetime import timedelta
 
-from django.db.models import (CharField, Count, EmailField, Q, SlugField, Sum,
-                              TextField)
+from django.core.cache import cache
+from django.db import (DEFAULT_DB_ALIAS, DatabaseError, IntegrityError,
+                       connections, transaction)
+from django.db.models import Count, Sum
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from core.models import (AiCallLog, Bet, Bonus, Game, GameProvider,
-                         PlatformSetting, Transaction, User, UserSetting, Wallet)
+from core import super_admin_data as data
+from core.models import (Affiliate, Agent, SuperAdminWebhookNonce, Transaction,
+                         User, Wallet)
 from services.super_admin_keys import resolve_signing_key
-from services.webhook_verify import (HEADER_KEY_ID, SignatureError,
-                                     verify_incoming)
 from services.tenant_resolver import resolve_tenant
+from services.webhook_verify import (HEADER_KEY_ID, HEADER_NONCE,
+                                     SIGNATURE_MAX_SKEW_SECONDS, SignatureError,
+                                     verify_incoming)
 from tenants.state import use_tenant
 
-# dataset key -> (model, ordering, whitelisted columns). Mirrors ``_DATASETS`` in
-# super_admin/api/tenants/views.py byte-for-byte (same keys, labels, order,
-# columns) so the console renders identical results whichever source it pulls from.
-_DATASETS = {
-    'users': {
-        'label': 'Users',
-        'model': User,
-        'order': '-created_at',
-        'columns': ['id', 'username', 'country_code', 'phone', 'full_name',
-                    'role', 'account_status', 'last_login_at', 'created_at'],
-    },
-    'user_settings': {
-        'label': 'User Settings',
-        'model': UserSetting,
-        'order': '-created_at',
-        'columns': ['id', 'user_id', 'gender', 'phone_verified',
-                    'two_factor_enabled', 'currency', 'registration_path',
-                    'fraud_score', 'is_demo', 'created_at'],
-    },
-    'wallets': {
-        'label': 'Wallets',
-        'model': Wallet,
-        'order': '-updated_at',
-        'columns': ['id', 'user_id', 'main_balance', 'bonus_balance',
-                    'exposure_balance', 'locked_balance', 'currency', 'updated_at'],
-    },
-    'transactions': {
-        'label': 'Transactions',
-        'model': Transaction,
-        'order': '-created_at',
-        'columns': ['id', 'user_id', 'type', 'amount', 'currency', 'status',
-                    'payment_method', 'reference_number', 'created_at'],
-    },
-    'bets': {
-        'label': 'Bets',
-        'model': Bet,
-        'order': '-created_at',
-        'columns': ['id', 'user_id', 'game_id', 'bet_amount', 'odds', 'payout',
-                    'status', 'created_at'],
-    },
-    'games': {
-        'label': 'Games',
-        'model': Game,
-        'order': 'sort_order',
-        'columns': ['id', 'provider_id', 'name', 'slug', 'category', 'rtp',
-                    'min_bet', 'max_bet', 'is_featured', 'is_active_web',
-                    'play_count', 'created_at'],
-    },
-    'game_providers': {
-        'label': 'Game Providers',
-        'model': GameProvider,
-        'order': 'name',
-        'columns': ['id', 'name', 'slug', 'is_active', 'created_at'],
-    },
-    'bonuses': {
-        'label': 'Bonuses',
-        'model': Bonus,
-        'order': '-created_at',
-        'columns': ['id', 'name', 'display_title', 'bonus_type', 'value_type',
-                    'value_amount', 'min_deposit', 'wagering_multiplier', 'status',
-                    'start_date', 'end_date', 'created_at'],
-    },
-    'ai_call_logs': {
-        'label': 'AI Call Logs',
-        'model': AiCallLog,
-        'order': '-created_at',
-        'columns': ['id', 'user_id', 'voice_executive_id', 'duration_seconds',
-                    'deposit_intent', 'deposit_amount', 'status', 'created_at'],
-    },
-    'platform_settings': {
-        'label': 'Platform Settings',
-        'model': PlatformSetting,
-        'order': 'setting_key',
-        'columns': ['id', 'setting_key', 'setting_value', 'updated_at'],
-    },
-}
-
-_MAX_PAGE_SIZE = 200
-_DEFAULT_PAGE_SIZE = 50
+logger = logging.getLogger('super_admin_data')
 
 
 def _error(message: str, status: int):
     return JsonResponse({'error': message}, status=status)
 
 
-def _jsonable(value):
-    """Coerce ORM values to JSON-serialisable primitives."""
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    return value
-
-
-def _text_columns(model, columns):
-    """Whitelisted columns that are CharField/TextField/EmailField — searchable."""
-    searchable = (CharField, EmailField, SlugField, TextField)
-    out = []
-    for col in columns:
-        field_name = col[:-3] if col.endswith('_id') else col
-        try:
-            field = model._meta.get_field(field_name)
-        except Exception:
-            continue
-        if isinstance(field, searchable):
-            out.append(col)
-    return out
+def _json_body(request) -> dict:
+    try:
+        body = json.loads(request.body or b'{}')
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def _received_path(request) -> str:
@@ -152,103 +69,97 @@ def _received_path(request) -> str:
     return request.path + ('?' + qs if qs else '')
 
 
-def _summary_payload(resolved, alias: str) -> dict:
-    tenant_key = str(resolved.product_id) if resolved.product_id is not None else None
-    datasets = []
-    with use_tenant(tenant_key, alias):
-        for key, cfg in _DATASETS.items():
-            datasets.append({
-                'key': key,
-                'label': cfg['label'],
-                'count': cfg['model'].objects.count(),
-            })
+# ---------------------------------------------------------------------------
+# Replay protection for writes
+# ---------------------------------------------------------------------------
 
-        wallet_totals = Wallet.objects.aggregate(
-            main=Sum('main_balance'), bonus=Sum('bonus_balance'),
-            locked=Sum('locked_balance'),
-        )
-        tx_by_status = {
-            row['status']: {'count': row['n'], 'amount': float(row['total'] or 0)}
-            for row in Transaction.objects.values('status').annotate(
-                n=Count('id'), total=Sum('amount'))
-        }
-        aggregates = {
-            'total_main_balance': float(wallet_totals['main'] or 0),
-            'total_bonus_balance': float(wallet_totals['bonus'] or 0),
-            'total_locked_balance': float(wallet_totals['locked'] or 0),
-            'users_by_status': {
-                row['account_status']: row['n']
-                for row in User.objects.values('account_status').annotate(n=Count('id'))
-            },
-            'transactions_by_status': tx_by_status,
-        }
-
-    return {
-        'id': resolved.product_id,
-        'name': resolved.name,
-        'status': resolved.status,
-        'datasets': datasets,
-        'aggregates': aggregates,
-    }
+# 'table' once the nonce table has accepted a row, 'cache' if this database
+# cannot hold one, None until the first write tells us which.
+_nonce_store: str | None = None
+# A nonce only has to be remembered while its signature could still verify.
+_NONCE_TTL = timedelta(seconds=SIGNATURE_MAX_SKEW_SECONDS * 2)
 
 
-def _dataset_payload(dataset: str, resolved, alias: str, params) -> dict:
-    cfg = _DATASETS[dataset]
-    tenant_key = str(resolved.product_id) if resolved.product_id is not None else None
+def _record_nonce(key_id: str, nonce: str, alias) -> None:
+    with transaction.atomic(using=alias or DEFAULT_DB_ALIAS):
+        SuperAdminWebhookNonce.objects.create(key_id=key_id, nonce=nonce)
+
+
+def _create_nonce_table(alias) -> None:
+    """Databases created before the table existed get it on the first write."""
     try:
-        page = max(1, int(params.get('page', 1)))
-    except (TypeError, ValueError):
-        page = 1
+        with connections[alias or DEFAULT_DB_ALIAS].schema_editor() as editor:
+            editor.create_model(SuperAdminWebhookNonce)
+        logger.info('created table %s', SuperAdminWebhookNonce._meta.db_table)
+    except DatabaseError:
+        # Most likely another worker created it a moment ago; the retry in
+        # consume_write_nonce finds out.
+        pass
+
+
+def _prune_nonces() -> None:
     try:
-        page_size = int(params.get('page_size', _DEFAULT_PAGE_SIZE))
-    except (TypeError, ValueError):
-        page_size = _DEFAULT_PAGE_SIZE
-    page_size = max(1, min(page_size, _MAX_PAGE_SIZE))
-    search = (params.get('q') or '').strip()
-
-    with use_tenant(tenant_key, alias):
-        model = cfg['model']
-        qs = model.objects.all()
-        if search:
-            text_fields = _text_columns(model, cfg['columns'])
-            if text_fields:
-                cond = Q()
-                for f in text_fields:
-                    cond |= Q(**{f'{f}__icontains': search})
-                qs = qs.filter(cond)
-        total = qs.count()
-        qs = qs.order_by(cfg['order'])
-        start = (page - 1) * page_size
-        rows = list(qs[start:start + page_size].values(*cfg['columns']))
-
-    for row in rows:
-        for col, val in row.items():
-            row[col] = _jsonable(val)
-
-    return {
-        'id': resolved.product_id,
-        'dataset': dataset,
-        'label': cfg['label'],
-        'columns': cfg['columns'],
-        'page': page,
-        'page_size': page_size,
-        'total': total,
-        'total_pages': max(1, (total + page_size - 1) // page_size),
-        'rows': rows,
-    }
+        SuperAdminWebhookNonce.objects.filter(
+            created_at__lt=timezone.now() - _NONCE_TTL).delete()
+    except DatabaseError:
+        logger.warning('could not prune Super Admin webhook nonces', exc_info=True)
 
 
-@csrf_exempt
-@require_http_methods(['GET'])
-def super_admin_data_webhook(request, resource):
-    """Verify a signed Super Admin pull and serve it from this product's own DB."""
+def consume_write_nonce(key_id: str, nonce: str, alias=None) -> bool:
+    """Remember a write's nonce. ``False`` if this signed request was seen before.
+
+    Falls back to the per-process cache only when the database cannot hold the
+    nonce table at all, and says so in the log: that check misses a replay that
+    lands on a different worker.
+    """
+    global _nonce_store
+    if _nonce_store != 'cache':
+        try:
+            _record_nonce(key_id, nonce, alias)
+        except IntegrityError:
+            return False
+        except DatabaseError:
+            if _nonce_store == 'table':
+                raise
+            _create_nonce_table(alias)
+            try:
+                _record_nonce(key_id, nonce, alias)
+            except IntegrityError:
+                return False
+            except DatabaseError:
+                _nonce_store = 'cache'
+                logger.warning(
+                    'table %s is unavailable; Super Admin write replay protection '
+                    'is per-process only', SuperAdminWebhookNonce._meta.db_table,
+                    exc_info=True)
+        if _nonce_store != 'cache':
+            _nonce_store = 'table'
+            # Writes are rare and human-driven, so an occasional sweep keeps the
+            # table to a few rows without a scheduled job.
+            if secrets.randbelow(50) == 0:
+                _prune_nonces()
+            return True
+    return cache.add(f'sa-webhook-nonce:{key_id}:{nonce}', 1,
+                     timeout=int(_NONCE_TTL.total_seconds()))
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+def _authenticate_super_admin(request, *, write: bool = False):
+    """Verify a signed Super Admin request and resolve this product.
+
+    Returns ``(resolved, alias, None)`` on success, or ``(None, None, response)``
+    with the error response to send.
+    """
     # 1. Identify the signing key from the request and look up its public half.
     key_id = request.headers.get(HEADER_KEY_ID, '')
     if not key_id:
-        return _error('Missing X-SA-Key-Id', 401)
+        return None, None, _error('Missing X-SA-Key-Id', 401)
     key = resolve_signing_key(key_id)
     if not key:
-        return _error('Unknown signing key', 401)
+        return None, None, _error('Unknown signing key', 401)
 
     # 2. Verify the signature (replay window + RSA-PSS over the canonical string).
     try:
@@ -260,7 +171,7 @@ def super_admin_data_webhook(request, resource):
             body=request.body or b'',
         )
     except SignatureError as e:
-        return _error(str(e), 401)
+        return None, None, _error(str(e), 401)
 
     # 3. Resolve THIS product from its control-plane config (key-oriented). The
     #    verified signature already proves the request targets this product — the
@@ -268,20 +179,138 @@ def super_admin_data_webhook(request, resource):
     #    needs to be exchanged or cross-checked.
     resolved = resolve_tenant()
     if not resolved:
-        return _error('Product not resolved; control-plane config unavailable', 503)
+        return None, None, _error('Product not resolved; control-plane config unavailable', 503)
     # Feature data lives on the ``default`` connection (this instance serves one
     # product); ``None`` lets the router target it.
     alias = resolved.db_alias or None
 
-    # 4. Read this product's OWN database and return the console's JSON shapes.
-    try:
-        if resource == 'summary':
-            payload = _summary_payload(resolved, alias)
-        elif resource in _DATASETS:
-            payload = _dataset_payload(resource, resolved, alias, request.GET)
-        else:
-            return _error('Unknown dataset', 404)
-    except Exception as e:
-        return _error(f'Could not read product database: {e}', 502)
+    # 4. A write must be new. Reads are safe to repeat and skip this.
+    if write:
+        try:
+            fresh = consume_write_nonce(key_id, request.headers.get(HEADER_NONCE, ''), alias)
+        except DatabaseError:
+            logger.exception('could not record a Super Admin write nonce')
+            return None, None, _error('Could not record the request for replay '
+                                      'protection; nothing was changed.', 503)
+        if not fresh:
+            return None, None, _error('This signed request was already used. Send it '
+                                      'again from Super Admin to retry.', 409)
+    return resolved, alias, None
 
-    return JsonResponse(payload)
+
+def _run(resolved, alias, fn, *args):
+    """Run one console operation against this product's own database."""
+    tenant_key = str(resolved.product_id) if resolved.product_id is not None else None
+    try:
+        with use_tenant(tenant_key, alias):
+            return JsonResponse(fn(*args))
+    except data.DataError as e:
+        body = {'error': str(e)}
+        if e.fields:
+            body['fields'] = e.fields
+        return JsonResponse(body, status=e.status)
+    except Exception as e:  # noqa: BLE001 — reported to the console, logged here
+        logger.exception('super admin data request failed')
+        return _error(f'Could not complete the request on the product database: {e}', 502)
+
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+
+def _summary_payload(resolved, alias) -> dict:
+    wallet_totals = Wallet.objects.aggregate(
+        main=Sum('main_balance'), bonus=Sum('bonus_balance'),
+        locked=Sum('locked_balance'),
+    )
+    aggregates = {
+        'total_main_balance': float(wallet_totals['main'] or 0),
+        'total_bonus_balance': float(wallet_totals['bonus'] or 0),
+        'total_locked_balance': float(wallet_totals['locked'] or 0),
+        'users_by_status': {
+            row['account_status']: row['n']
+            for row in User.objects.values('account_status').annotate(n=Count('id'))
+        },
+        'transactions_by_status': {
+            row['status']: {'count': row['n'], 'amount': float(row['total'] or 0)}
+            for row in Transaction.objects.values('status').annotate(
+                n=Count('id'), total=Sum('amount'))
+        },
+    }
+    # Partner money. Agent applications have no credit yet, so only live
+    # accounts count toward the agent balance.
+    agent_totals = data._safe(
+        lambda: Agent.objects.exclude(status__in=Agent.APPLICATION_STATUSES)
+        .aggregate(balance=Sum('balance'), exposure=Sum('exposure')),
+        {},
+    )
+    affiliate_totals = data._safe(
+        lambda: Affiliate.objects.aggregate(
+            pending=Sum('pending_commission'), paid=Sum('paid_commission')),
+        {},
+    )
+    aggregates.update({
+        'total_agent_balance': float(agent_totals.get('balance') or 0),
+        'total_agent_exposure': float(agent_totals.get('exposure') or 0),
+        'total_affiliate_pending_commission': float(affiliate_totals.get('pending') or 0),
+        'total_affiliate_paid_commission': float(affiliate_totals.get('paid') or 0),
+    })
+    return {
+        'id': resolved.product_id,
+        'name': resolved.name,
+        'status': resolved.status,
+        'groups': [{'key': k, 'label': label} for k, label in data.GROUPS],
+        'datasets': data.dataset_list(alias),
+        'aggregates': aggregates,
+        # Tells the console this product accepts writes over the webhook.
+        'writable': True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def super_admin_data_webhook(request, resource):
+    """``summary``, one page of a dataset (GET), or a new record (POST)."""
+    write = request.method == 'POST'
+    if resource == 'summary' and write:
+        return _error('The summary is read-only.', 405)
+    resolved, alias, failure = _authenticate_super_admin(request, write=write)
+    if failure:
+        return failure
+    if resource == 'summary':
+        return _run(resolved, alias, _summary_payload, resolved, alias)
+    if write:
+        return _run(resolved, alias, data.create_record, resource,
+                    _json_body(request).get('values'))
+    return _run(resolved, alias, data.list_rows, resource, request.GET)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'PATCH', 'DELETE'])
+def super_admin_record_webhook(request, dataset, pk):
+    """One record: read it (GET), change it (PATCH ``{changes}``) or delete it."""
+    resolved, alias, failure = _authenticate_super_admin(
+        request, write=request.method != 'GET')
+    if failure:
+        return failure
+    if request.method == 'PATCH':
+        return _run(resolved, alias, data.update_record, dataset, pk,
+                    _json_body(request).get('changes'))
+    if request.method == 'DELETE':
+        return _run(resolved, alias, data.delete_record, dataset, pk)
+    return _run(resolved, alias, data.get_record, dataset, pk)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def super_admin_action_webhook(request, dataset, pk, action):
+    """Run a record action (``{values}`` holds its inputs)."""
+    resolved, alias, failure = _authenticate_super_admin(request, write=True)
+    if failure:
+        return failure
+    return _run(resolved, alias, data.run_action, dataset, pk, action,
+                _json_body(request).get('values'))

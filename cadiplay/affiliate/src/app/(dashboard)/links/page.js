@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Link2, Image, Smartphone, Plus } from 'lucide-react';
+import { Link2, Image, Smartphone, Plus, Download } from 'lucide-react';
 import { useAffiliateData } from '../../../hooks/useAffiliateData';
 import { toast } from '../../../lib/toast';
 import LinkDirectoryTab from './_components/LinkDirectoryTab';
@@ -9,6 +9,27 @@ import CreativeGalleryTab from './_components/CreativeGalleryTab';
 import DeepLinkBuilderTab from './_components/DeepLinkBuilderTab';
 import CreateLinkModal from './_components/CreateLinkModal';
 import QrCodeModal from './_components/QrCodeModal';
+
+/** Download the loaded link directory as CSV — built from the same rows the table shows. */
+function exportLinksCsv(links) {
+  const header = ['Campaign', 'Code', 'Sub-ID', 'Target', 'Tracking URL', 'Clicks', 'Signups',
+    'FTDs', 'Conversion %', 'Commission', 'Status', 'Created'];
+  const escape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = links.map((l) => [
+    l.name, l.code, l.sub_id || '', l.target_path, l.tracking_url, l.clicks, l.signups, l.ftds,
+    l.clicks ? ((l.ftds / l.clicks) * 100).toFixed(1) : '0.0', l.commission,
+    l.is_active ? 'active' : 'archived', l.created_at || '',
+  ]);
+  const csv = [header, ...rows].map((r) => r.map(escape).join(',')).join('\n');
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `tracking-links-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 
 
@@ -70,13 +91,22 @@ export default function LinksPage() {
         
         
         {activeTab === 'links' && (
-          
-          <button
-            onClick={() => setShowCreateModal(true)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-brand-400 to-brand-600 text-black font-bold text-sm shadow-sm hover:shadow-md hover:brightness-105 transition-all shrink-0"
-          >
-            <Plus className="w-4 h-4" /> Create Link
-          </button>
+          <div className="flex gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => exportLinksCsv(links)}
+              disabled={!links.length}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold text-sm hover:bg-slate-50 dark:hover:bg-slate-800 transition-all disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" /> Export CSV
+            </button>
+            <button
+              onClick={() => setShowCreateModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-brand-400 to-brand-600 text-black font-bold text-sm shadow-sm hover:shadow-md hover:brightness-105 transition-all shrink-0"
+            >
+              <Plus className="w-4 h-4" /> Create Link
+            </button>
+          </div>
         )}
       </div>
 

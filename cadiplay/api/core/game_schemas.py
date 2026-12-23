@@ -185,6 +185,33 @@ def provider_references(payload: dict | None) -> set[str]:
     return refs
 
 
+def provider_bet_id(payload: dict | None) -> str | None:
+    """The sportsbook's own id for the bet a stake callback placed.
+
+    Exchange bets carry one each (``betslip.bets[].id``, e.g. ``f27207900``).
+    A sportsbook slip's bets repeat their event id there instead, so the slip
+    id is the bet's. SABA names its bet ``refId`` (inside ``txns`` for a
+    parlay); its ticket number only comes on a later confirm callback the
+    round is not linked to. Casino games send no such record: None.
+    """
+    inner = _json_object((payload or {}).get('data')) if isinstance(payload, dict) else None
+    if not inner:
+        return None
+    slip = inner.get('betslip')
+    if isinstance(slip, dict):
+        ids = [
+            _text(b.get('id'))
+            for b in slip.get('bets') or []
+            if isinstance(b, dict) and _text(b.get('id')) != _text(b.get('event_id'))
+        ]
+        ids = [i for i in dict.fromkeys(ids) if i]
+        return ', '.join(ids) if ids else _text(slip.get('id'))
+    txns = [t for t in inner.get('txns') or [] if isinstance(t, dict)]
+    return _text(inner.get('refId')) or next(
+        (_text(t.get('refId')) for t in txns if _text(t.get('refId'))), None
+    )
+
+
 @dataclass(frozen=True)
 class SportsSelection:
     bet_id: str | None
@@ -285,4 +312,69 @@ class SportsSettlement:
             trade_profit=_decimal_or_none((slip_settle or {}).get('trade_profit')),
             explicit=explicit,
             selections=tuple(selections),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Manual round result (admin bet-history console)
+# --------------------------------------------------------------------------- #
+
+MANUAL_RESULTS = ('pending', 'won', 'lost')
+
+# Largest figure an admin may type: well inside the DECIMAL(18,2) wallet column,
+# so a fat-fingered amount is refused here rather than failing the write.
+_MANUAL_AMOUNT_MAX = Decimal('9999999999.99')
+_MANUAL_NOTES_MAX = 200
+_CENT = Decimal('0.01')
+
+
+@dataclass(frozen=True)
+class ManualResultRequest:
+    """An admin setting a round's result by hand.
+
+    ``amount`` is the round's net result as the Result column shows it — the
+    profit for ``won``, the loss for ``lost`` — and is absent for ``pending``.
+    ``expected_status`` / ``expected_win`` echo the round as the admin saw it,
+    so a provider result that lands while the dialog is open is not silently
+    overwritten.
+    """
+
+    result: str
+    amount: Decimal | None
+    notes: str
+    expected_status: str | None
+    expected_win: Decimal | None
+
+    @classmethod
+    def parse(cls, body: dict) -> 'ManualResultRequest':
+        if not isinstance(body, dict):
+            raise ValueError('Expected a JSON object')
+        result = str(body.get('result') or '').strip().lower()
+        if result not in MANUAL_RESULTS:
+            raise ValueError('result must be pending, won or lost')
+
+        amount = None
+        if result != 'pending':
+            raw = body.get('amount')
+            if raw is None or str(raw).strip() == '':
+                raise ValueError(f'Enter how much was {result}')
+            amount = _decimal_or_none(str(raw).strip())
+            if amount is None or amount < 0:
+                raise ValueError('Enter a valid amount')
+            if amount > _MANUAL_AMOUNT_MAX:
+                raise ValueError('That amount is too large')
+            if amount != amount.quantize(_CENT):
+                raise ValueError('Use at most 2 decimal places')
+            amount = amount.quantize(_CENT)
+
+        expected_status = _text(body.get('expected_status'))
+        if expected_status not in (None, 'pending', 'settled'):
+            raise ValueError('expected_status must be pending or settled')
+
+        return cls(
+            result=result,
+            amount=amount,
+            notes=(_text(body.get('notes')) or '')[:_MANUAL_NOTES_MAX],
+            expected_status=expected_status,
+            expected_win=_decimal_or_none(body.get('expected_win_amount')),
         )

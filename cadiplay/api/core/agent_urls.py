@@ -35,10 +35,8 @@ urlpatterns = [
     path('agent/me', views.me),
     path('agent/profile/password', views.change_password),
 
-    # --- Panel: home and sport analysis ---
+    # --- Panel: home ---
     path('agent/dashboard', views.dashboard),
-    path('agent/sport-analysis', views.sport_analysis),
-    path('agent/sport-analysis/events/<int:event_id>', views.event_book),
 
     # --- Panel: clients (downline agents) ---
     path('agent/clients', views.clients),
@@ -55,8 +53,7 @@ urlpatterns = [
     path('agent/settle', views.settle),
 
     # --- Panel: reports. <kind> is one of agent_services.REPORT_BUILDERS:
-    # --- pl-market, pl-agent, bet-list, transfer-statement, settlement,
-    # --- transactions, event-pl, real-revenue.
+    # --- transfer-statement, settlement, transactions, real-revenue.
     # --- The literal /export path is listed first so it cannot be swallowed by
     # --- the <str:kind> converter above it.
     path('agent/reports/<str:kind>/export', views.report_export),

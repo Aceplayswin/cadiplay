@@ -1,7 +1,7 @@
 """ORM models for the affiliate program.
 
 Split out of ``core/models.py`` because this is a distinct trust boundary — an
-affiliate is neither a player nor staff — and because these 18 models would
+affiliate is neither a player nor staff — and because these models would
 otherwise roughly double that file. ``core/models.py`` re-exports everything
 here, so ``from core.models import Affiliate`` keeps working.
 
@@ -13,9 +13,8 @@ Two rules make that re-export safe and must not be broken:
 * every model declares ``app_label = 'core'`` explicitly, since Django cannot
   infer it from a module that is not the app's ``models`` module.
 
-Tables come from ``database/init.sql``
-(migrations are disabled product-wide via ``MIGRATION_MODULES``), so field
-definitions here describe existing columns rather than create them.
+The initial migration adopts the legacy MySQL tables. Subsequent model
+changes use versioned migrations in ``core/migrations``.
 """
 
 from django.db import models
@@ -28,18 +27,16 @@ __all__ = [
     'AffiliateCommissionLedger',
     'AffiliatePayout',
     'AffiliatePayoutMethod',
-    'AffiliateApiKey',
-    'AffiliateApiNonce',
-    'AffiliateApiLog',
     'AffiliateCreative',
     'AffiliateKycDocument',
-    'AffiliateSupportTicket',
-    'AffiliateTicketMessage',
     'AffiliateFraudFlag',
     'AffiliateAuditLog',
     'AffiliateLoginChallenge',
     'AffiliateCommissionRun',
+    'AffiliateCommissionStatement',
     'Notification',
+    'AffiliateExtra',
+    'AffiliatePlayerAssignment',
 ]
 
 
@@ -111,6 +108,13 @@ class Affiliate(models.Model):
     total_referrals = models.IntegerField(default=0)
     total_commission = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     payout_threshold = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    # 0 inherits the programme default. A referred player earns commission only
+    # once their deposits reach this amount within their first min_redeposits
+    # deposits (a limit, despite the name), inside qualification_period_days
+    # of signup.
+    min_deposit = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    min_redeposits = models.IntegerField(default=0)
+    qualification_period_days = models.IntegerField(default=0)
     # Display caches, refreshed by the commission run and payout transitions.
     pending_commission = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     approved_commission = models.DecimalField(max_digits=18, decimal_places=2, default=0)
@@ -132,10 +136,8 @@ class Affiliate(models.Model):
     onboarding_complete = models.BooleanField(default=False)
     terms_accepted_at = models.DateTimeField(null=True, blank=True)
     timezone = models.CharField(max_length=64, default='Asia/Kolkata')
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     notification_prefs = models.JSONField(null=True, blank=True)
-    webhook_url = models.CharField(max_length=500, null=True, blank=True)
-
     # Application fields, captured by the public apply form.
     traffic_source = models.CharField(max_length=60, null=True, blank=True)
     expected_volume = models.CharField(max_length=40, null=True, blank=True)
@@ -246,6 +248,9 @@ class AffiliateReferral(models.Model):
         max_digits=18, decimal_places=2, default=0
     )
     cpa_paid = models.BooleanField(default=False)
+    # Stamped once, on the deposit that meets the affiliate's minimum deposit,
+    # redeposit count, and qualification window. Commission waits for this.
+    qualified_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.ACTIVE
     )
@@ -284,6 +289,9 @@ class AffiliateCommissionLedger(models.Model):
         FTD = 'ftd', 'First deposit'
         NETWORK_COMMISSION = 'network_commission', 'Network commission'
         MANUAL = 'manual', 'Manual'
+        # Only written for an affiliate whose AffiliateExtra.revshare_basis is
+        # net_deposit; the enum value is added by ensure_affiliate_extras.
+        NET_DEPOSIT = 'net_deposit', 'Net deposit'
 
     class Status(models.TextChoices):
         PENDING = 'pending', 'Pending'
@@ -304,7 +312,7 @@ class AffiliateCommissionLedger(models.Model):
     base_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     rate = models.DecimalField(max_digits=6, decimal_places=2, default=0)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.PENDING
     )
@@ -340,7 +348,7 @@ class AffiliatePayout(models.Model):
         Affiliate, on_delete=models.CASCADE, db_column='affiliate_id'
     )
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     method_id = models.BigIntegerField(null=True, blank=True)
     # Snapshotted at request time so history stays readable after a method is
     # edited or deleted.
@@ -388,99 +396,10 @@ class AffiliatePayoutMethod(models.Model):
         db_table = 'affiliate_payout_methods'
 
 
-class AffiliateApiKey(models.Model):
-    """Public half of a partner's signing keypair.
-
-    There is no private-key column and there never should be: the private half
-    is returned to the affiliate once, at generation, and is not persisted.
-    """
-
-    class Status(models.TextChoices):
-        ACTIVE = 'active', 'Active'
-        ROTATING = 'rotating', 'Rotating'
-        REVOKED = 'revoked', 'Revoked'
-
-    id = models.BigAutoField(primary_key=True)
-    affiliate = models.ForeignKey(
-        Affiliate, on_delete=models.CASCADE, db_column='affiliate_id'
-    )
-    key_id = models.CharField(max_length=64, unique=True)
-    public_pem = models.TextField()
-    fingerprint = models.CharField(max_length=64, null=True, blank=True)
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.ACTIVE
-    )
-    last_used_at = models.DateTimeField(null=True, blank=True)
-    # A rotating key keeps verifying until this moment, so in-flight partner
-    # requests do not break the instant a new key is issued.
-    grace_until = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    revoked_at = models.DateTimeField(null=True, blank=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'affiliate_api_keys'
 
 
-class AffiliateApiNonce(models.Model):
-    """Replay protection for signed partner requests.
-
-    Deliberately a table and not the cache: CACHES is LocMemCache, which is
-    per-process, so a cache-backed nonce store stops working the moment there is
-    more than one worker — silently, which is the worst kind.
-    """
-
-    id = models.BigAutoField(primary_key=True)
-    key_id = models.CharField(max_length=64)
-    nonce = models.CharField(max_length=96)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'affiliate_api_nonces'
-        unique_together = (('key_id', 'nonce'),)
 
 
-class AffiliateApiLog(models.Model):
-    """Signed-request audit trail, surfaced in the portal's API screen so a
-    partner can debug their own integration without asking support."""
-
-    class Direction(models.TextChoices):
-        INBOUND = 'inbound', 'Inbound'
-        OUTBOUND = 'outbound', 'Outbound'
-
-    class SignatureResult(models.TextChoices):
-        VALID = 'valid', 'Valid'
-        INVALID = 'invalid', 'Invalid'
-        MISSING = 'missing', 'Missing'
-        REPLAY = 'replay', 'Replay'
-        EXPIRED = 'expired', 'Expired'
-        REVOKED = 'revoked', 'Revoked'
-
-    id = models.BigAutoField(primary_key=True)
-    affiliate = models.ForeignKey(
-        Affiliate,
-        on_delete=models.CASCADE,
-        null=True,
-        blank=True,
-        db_column='affiliate_id',
-    )
-    key_id = models.CharField(max_length=64, null=True, blank=True)
-    direction = models.CharField(
-        max_length=10, choices=Direction.choices, default=Direction.INBOUND
-    )
-    endpoint = models.CharField(max_length=255, null=True, blank=True)
-    method = models.CharField(max_length=10, null=True, blank=True)
-    status_code = models.IntegerField(null=True, blank=True)
-    signature_result = models.CharField(
-        max_length=20, choices=SignatureResult.choices, null=True, blank=True
-    )
-    note = models.CharField(max_length=255, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'affiliate_api_logs'
 
 
 class AffiliateCreative(models.Model):
@@ -512,9 +431,7 @@ class AffiliateCreative(models.Model):
 
 
 class AffiliateKycDocument(models.Model):
-    """Separate from `kyc_documents`, whose user_id is NOT NULL with an FK to
-    users — an affiliate has no users row — and whose document_type enum cannot
-    express a company registration."""
+    """Verification documents owned by an affiliate rather than a player."""
 
     class DocumentType(models.TextChoices):
         ID_PROOF = 'id_proof', 'ID proof'
@@ -549,72 +466,8 @@ class AffiliateKycDocument(models.Model):
         db_table = 'affiliate_kyc_documents'
 
 
-class AffiliateSupportTicket(models.Model):
-    """Separate from `support_tickets` for the same reason as KYC documents."""
-
-    class Category(models.TextChoices):
-        PAYOUT = 'payout', 'Payout'
-        COMMISSION = 'commission', 'Commission'
-        TRACKING = 'tracking', 'Tracking'
-        ACCOUNT = 'account', 'Account'
-        API = 'api', 'API'
-        OTHER = 'other', 'Other'
-
-    class Priority(models.TextChoices):
-        LOW = 'low', 'Low'
-        NORMAL = 'normal', 'Normal'
-        HIGH = 'high', 'High'
-
-    class Status(models.TextChoices):
-        OPEN = 'open', 'Open'
-        IN_PROGRESS = 'in_progress', 'In progress'
-        PENDING_AFFILIATE = 'pending_affiliate', 'Pending affiliate'
-        RESOLVED = 'resolved', 'Resolved'
-        CLOSED = 'closed', 'Closed'
-
-    id = models.BigAutoField(primary_key=True)
-    affiliate = models.ForeignKey(
-        Affiliate, on_delete=models.CASCADE, db_column='affiliate_id'
-    )
-    subject = models.CharField(max_length=255)
-    category = models.CharField(
-        max_length=20, choices=Category.choices, default=Category.OTHER
-    )
-    priority = models.CharField(
-        max_length=10, choices=Priority.choices, default=Priority.NORMAL
-    )
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.OPEN
-    )
-    assigned_to = models.BigIntegerField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'affiliate_support_tickets'
 
 
-class AffiliateTicketMessage(models.Model):
-    class SenderType(models.TextChoices):
-        AFFILIATE = 'affiliate', 'Affiliate'
-        STAFF = 'staff', 'Staff'
-        SYSTEM = 'system', 'System'
-
-    id = models.BigAutoField(primary_key=True)
-    ticket = models.ForeignKey(
-        AffiliateSupportTicket, on_delete=models.CASCADE, db_column='ticket_id'
-    )
-    sender_type = models.CharField(max_length=20, choices=SenderType.choices)
-    sender_id = models.BigIntegerField(null=True, blank=True)
-    message = models.TextField()
-    # Staff-only note: never serialized to the affiliate-facing thread.
-    is_internal = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'affiliate_ticket_messages'
 
 
 class AffiliateFraudFlag(models.Model):
@@ -660,12 +513,7 @@ class AffiliateFraudFlag(models.Model):
 
 
 class AffiliateAuditLog(models.Model):
-    """Who did what to an affiliate account.
-
-    Dedicated rather than reusing `admin_audit_logs`, which FKs admin_id to
-    users and therefore cannot record an action an affiliate took on their own
-    account.
-    """
+    """Compatibility shape and actor constants for affiliate_audit.log."""
 
     class ActorType(models.TextChoices):
         AFFILIATE = 'affiliate', 'Affiliate'
@@ -673,13 +521,10 @@ class AffiliateAuditLog(models.Model):
         SYSTEM = 'system', 'System'
 
     id = models.BigAutoField(primary_key=True)
-    affiliate = models.ForeignKey(
-        Affiliate,
-        on_delete=models.CASCADE,
-        null=True,
-        blank=True,
-        db_column='affiliate_id',
-    )
+    # Compatibility shape for archived records only. It is deliberately not a
+    # ForeignKey: deleting an affiliate must never make Django query a removed
+    # audit table.
+    affiliate_id = models.BigIntegerField(null=True, blank=True)
     actor_type = models.CharField(max_length=20, choices=ActorType.choices)
     actor_id = models.BigIntegerField(null=True, blank=True)
     actor_label = models.CharField(max_length=80, null=True, blank=True)
@@ -693,6 +538,7 @@ class AffiliateAuditLog(models.Model):
     class Meta:
         app_label = 'core'
         db_table = 'affiliate_audit_logs'
+        managed = False
 
 
 class AffiliateLoginChallenge(models.Model):
@@ -759,6 +605,56 @@ class AffiliateCommissionRun(models.Model):
         db_table = 'affiliate_commission_runs'
 
 
+class AffiliateCommissionStatement(models.Model):
+    """How one affiliate's revenue share was worked out for one commission
+    period (their settlement cycle), kept by the commission engine.
+
+    NGR = GGR - bonuses - provider fees - payment costs, summed over the
+    affiliate's eligible players, and commission = NGR x rate (nothing when
+    NGR is not positive). While the period is open the nightly run rewrites the
+    row with the period so far; ``through_date`` is the last day included.
+    ``details`` holds the per-provider fees and per-player lines.
+
+    ``settled_amount`` is commission of this period already approved, paid,
+    rejected or clawed back before the run, which the run never pays again, and
+    ``posted_amount`` is what the run left pending on top of it.
+
+    Created by ``python manage.py ensure_affiliate_commission_statements``.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    affiliate_id = models.BigIntegerField()
+    period_start = models.DateField()
+    period_end = models.DateField()
+    through_date = models.DateField()
+    cycle = models.CharField(max_length=20, default='default')
+    basis = models.CharField(max_length=20, default='ngr')
+    players = models.IntegerField(default=0)
+    stakes = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    wins = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    ggr = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    bonus_cost = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    provider_fees = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    payment_costs = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    deposits = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    withdrawals = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    ngr = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    rate = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    commission = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    settled_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    posted_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    override_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    details = models.JSONField(null=True, blank=True)
+    run_id = models.BigIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = 'core'
+        db_table = 'affiliate_commission_statements'
+        unique_together = (('affiliate_id', 'period_start'),)
+
+
 class Notification(models.Model):
     """In-app notification for exactly one of a player, a staff member or an
     affiliate. The table shipped with init.sql from the start but had no model
@@ -778,3 +674,104 @@ class Notification(models.Model):
     class Meta:
         app_label = 'core'
         db_table = 'notifications'
+
+
+class AffiliateExtra(models.Model):
+    """Per-affiliate settings added after the original schema shipped.
+
+    Kept in its own table rather than as new ``affiliates`` columns on purpose:
+    every existing query selects every ``affiliates`` column, so a column the
+    database lacks would break the whole programme on deploy. A missing row here
+    simply means "defaults", and a missing table means the features that read it
+    fall back to today's behaviour (see ``core.affiliate_plus.get_extra``).
+
+    Created by ``python manage.py ensure_affiliate_extras``.
+    """
+
+    class RevshareBasis(models.TextChoices):
+        # The programme standard: GGR - bonuses - provider fees - payment costs
+        # over the commission period (core.affiliate_ngr).
+        NGR = 'ngr', 'NGR (GGR - bonuses - provider fees - payment costs)'
+        # The original calculation (stakes - wins), kept for partners on it.
+        GGR = 'ggr', 'GGR (stakes - wins), legacy'
+        NET_DEPOSIT = 'net_deposit', 'Net deposits (deposits - withdrawals)'
+
+    id = models.BigAutoField(primary_key=True)
+    affiliate_id = models.BigIntegerField(unique=True)
+    revshare_basis = models.CharField(
+        max_length=20, choices=RevshareBasis.choices, default=RevshareBasis.NGR
+    )
+    class SettlementCycle(models.TextChoices):
+        DEFAULT = 'default', 'Programme default'
+        DAILY = 'daily', 'Daily'
+        WEEKLY = 'weekly', 'Weekly (Monday)'
+        MONTHLY = 'monthly', 'Monthly (1st)'
+        SEMI_MONTHLY = 'semi_monthly', 'Twice a month (1st & 16th)'
+        CUSTOM = 'custom', 'Custom dates'
+        MANUAL = 'manual', 'Manual approval only'
+
+    # When calculated commission is approved into the withdrawable balance.
+    # 'default' keeps the programme-wide auto-approve-after-N-days rule.
+    settlement_cycle = models.CharField(
+        max_length=20, choices=SettlementCycle.choices, default=SettlementCycle.DEFAULT
+    )
+    # Days of the month for the 'custom' cycle, comma-separated ("5,20").
+    settlement_days = models.CharField(max_length=100, null=True, blank=True)
+    # When set, the automatic tier ladder never moves this affiliate.
+    tier_locked = models.BooleanField(default=False)
+    website = models.CharField(max_length=255, null=True, blank=True)
+    # May this affiliate download their transaction report? None follows the
+    # programme switch (portal_transactions_export_enabled); True or False is
+    # the admin's choice for this affiliate alone.
+    transactions_export = models.BooleanField(null=True, default=None)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = 'core'
+        db_table = 'affiliate_extras'
+
+
+class AffiliatePlayerAssignment(models.Model):
+    """One admin change to which affiliate a player belongs.
+
+    A player otherwise keeps their first attribution forever (see
+    ``AffiliateReferral``). Staff can assign, change, or remove it from the
+    console, and every such change is a row here: who did it, when, and why.
+
+    The rows also tell the commission engine when a player changed hands.
+    Activity before ``assigned_at`` earns for ``from_affiliate_id`` and activity
+    after it earns for ``to_affiliate_id`` (see ``core.affiliate_assignment``).
+    Either side is NULL when the player had, or is left with, no affiliate.
+
+    ``referral_id`` is the ``affiliate_referrals`` row involved. A change moves
+    that row to the new affiliate, so the id stays the same. A removal deletes
+    the row, so the id is all that remains, and ``snapshot`` keeps the state the
+    engine still needs to settle the old affiliate's final hours.
+
+    Plain integer columns rather than ForeignKeys, like the ledger: the history
+    must outlive a deleted affiliate or referral, and deleting an affiliate must
+    not make Django read a table an older database may not have yet.
+
+    Created by ``python manage.py ensure_affiliate_player_assignments``.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    user_id = models.BigIntegerField()
+    referral_id = models.BigIntegerField(null=True, blank=True)
+    from_affiliate_id = models.BigIntegerField(null=True, blank=True)
+    to_affiliate_id = models.BigIntegerField(null=True, blank=True)
+    # The moment the change takes effect. Commission splits here.
+    assigned_at = models.DateTimeField()
+    # users.id of the staff member, and their username at the time, so the
+    # record still names them after the account is renamed or removed.
+    assigned_by = models.BigIntegerField(null=True, blank=True)
+    assigned_by_label = models.CharField(max_length=255, null=True, blank=True)
+    reason = models.CharField(max_length=500, null=True, blank=True)
+    ip_address = models.CharField(max_length=45, null=True, blank=True)
+    snapshot = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = 'core'
+        db_table = 'affiliate_player_assignments'

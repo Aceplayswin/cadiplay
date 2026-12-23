@@ -5,15 +5,18 @@ Validation lives in the services so it holds regardless of caller.
 """
 
 import json
+import logging
 
 from django.db.utils import OperationalError, ProgrammingError
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from core import backoffice_reports as reports, backoffice_services as bo
+from core import backoffice_reports as reports, backoffice_services as bo, file_log_store
 from core.middleware import require_auth
 from core.schema_errors import is_missing_column_error, schema_error_response
+
+logger = logging.getLogger(__name__)
 
 
 def _body(request) -> dict:
@@ -32,22 +35,19 @@ def _admin_id(request):
 
 
 def _audit(request, action, entity_type=None, entity_id=None):
-    """Append to admin_audit_logs. Never lets a logging failure break a write."""
+    """Append to the structured admin audit file without blocking the action."""
     try:
-        from django.db import connection
-
-        with connection.cursor() as cur:
-            cur.execute(
-                '''INSERT INTO admin_audit_logs
-                       (admin_id, action, entity_type, entity_id, ip_address)
-                   VALUES (%s, %s, %s, %s, %s)''',
-                [
-                    _admin_id(request), action, entity_type, entity_id,
-                    request.META.get('REMOTE_ADDR'),
-                ],
-            )
+        file_log_store.append(file_log_store.ADMIN_AUDIT, {
+            'admin_id': _admin_id(request),
+            'action': action,
+            'entity_type': entity_type,
+            'entity_id': entity_id,
+            'before_value': None,
+            'after_value': None,
+            'ip_address': request.META.get('REMOTE_ADDR'),
+        })
     except Exception:  # pragma: no cover - auditing must never block the action
-        pass
+        logger.exception('admin audit write failed: %s', action)
 
 
 def _json(payload):
@@ -256,87 +256,6 @@ def frontend_rules_update(request, rule_id):
     try:
         result = reports.save_frontend_rule(_body(request), rule_id)
         _audit(request, 'frontend_rule.update', 'payment_frontend_rule', rule_id)
-        return _json(result)
-    except (ValueError, json.JSONDecodeError) as e:
-        return _fail(e)
-
-
-@require_auth(['admin'])
-@require_http_methods(['GET'])
-def queue(request, queue_type):
-    if queue_type not in ('decline', 'profile_upgrade'):
-        return _fail(ValueError('Unknown queue'), 404)
-    return _json(reports.list_queue(request.GET, queue_type))
-
-
-@csrf_exempt
-@require_auth(['admin'])
-@require_http_methods(['PATCH'])
-def queue_resolve(request, item_id):
-    try:
-        body = _body(request)
-        result = reports.resolve_queue_item(
-            item_id, body.get('status'), _admin_id(request), body.get('notes')
-        )
-        _audit(request, f'queue.{result["status"]}', 'cashier_queue_item', item_id)
-        return _json(result)
-    except (ValueError, json.JSONDecodeError) as e:
-        return _fail(e)
-
-
-# --------------------------------------------------------------------------
-# Mailing
-# --------------------------------------------------------------------------
-
-@require_auth(['admin'])
-@require_http_methods(['GET'])
-def templates(request):
-    return _json(reports.list_templates(request.GET))
-
-
-@csrf_exempt
-@require_auth(['admin'])
-@require_http_methods(['POST'])
-def templates_create(request):
-    try:
-        result = reports.save_template(_body(request), _admin_id(request))
-        _audit(request, 'template.create', 'mail_template', result['id'])
-        return JsonResponse(result, status=201)
-    except (ValueError, json.JSONDecodeError) as e:
-        return _fail(e)
-
-
-@csrf_exempt
-@require_auth(['admin'])
-@require_http_methods(['GET', 'PATCH', 'DELETE'])
-def templates_detail(request, template_id):
-    try:
-        if request.method == 'GET':
-            return _json(reports.get_template(template_id))
-        if request.method == 'DELETE':
-            result = reports.delete_template(template_id)
-            _audit(request, 'template.delete', 'mail_template', template_id)
-            return _json(result)
-        result = reports.save_template(
-            _body(request), _admin_id(request), template_id
-        )
-        _audit(request, 'template.update', 'mail_template', template_id)
-        return _json(result)
-    except (ValueError, json.JSONDecodeError) as e:
-        return _fail(e)
-
-
-@csrf_exempt
-@require_auth(['admin'])
-@require_http_methods(['GET', 'PUT'])
-def configuration(request, scope):
-    try:
-        if request.method == 'GET':
-            return _json(reports.get_configuration(scope))
-        result = reports.save_configuration(
-            scope, _body(request), _admin_id(request)
-        )
-        _audit(request, 'configuration.update', 'mail_configuration', None)
         return _json(result)
     except (ValueError, json.JSONDecodeError) as e:
         return _fail(e)

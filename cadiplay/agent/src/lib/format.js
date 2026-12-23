@@ -1,16 +1,16 @@
-// Shared formatting. Mirrors cadiplay/affiliate's helpers so the consoles read
-// identically — the platform is USDT throughout.
+// Shared formatting. Mirrors dollara/affiliate's helpers so the consoles read
+// identically — the platform is INR throughout.
 
-/** Money in USDT. Stored amounts are 100x the figure shown (6000 → 60). */
+/** Money, always two decimals, so a column of numbers lines up. */
 export function money(value) {
-  return `USDT ${(Number(value || 0) / 100).toLocaleString('en-US', {
+  return Number(value || 0).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  });
 }
 
 export function num(value) {
-  return Number(value || 0).toLocaleString('en-US');
+  return Number(value || 0).toLocaleString('en-IN');
 }
 
 export function pct(value, digits = 1) {
@@ -30,17 +30,57 @@ export function signClass(value) {
   return 'text-ink-muted';
 }
 
+// Dates are shown in full across the platform — day, month, year and a
+// wall-clock time down to the second, so two events in the same minute stay
+// distinguishable. `dateStyle`/`timeStyle` cannot be mixed with a `second`
+// field, so the parts are spelled out explicitly.
+const DATE_PARTS = { day: '2-digit', month: 'short', year: 'numeric' };
+const TIME_PARTS = { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true };
+
+/** "12 Mar 2024, 10:00:45 pm" */
 export function fmtDateTime(value) {
   if (!value) return '—';
-  return new Date(value).toLocaleString('en-IN', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  });
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-IN', { ...DATE_PARTS, ...TIME_PARTS });
 }
 
-export function fmtDate(value) {
+/**
+ * Also the full stamp. Every timestamp off the API carries a time, and the
+ * panel shows it, so `fmtDate` and `fmtDateTime` deliberately agree.
+ */
+export const fmtDate = fmtDateTime;
+
+// `fmtDateTime` above renders in whichever timezone the agent's own device is
+// set to, so two agents in different countries read different wall-clock
+// times for the same event. Report dates use `fmtDateTimeIst` instead: the
+// same instant pinned to IST, the zone the platform stores every time in, so a
+// report reads the same regardless of who is looking at it.
+const IST_DATE_PARTS = { ...DATE_PARTS, timeZone: 'Asia/Kolkata' };
+const IST_TIME_PARTS = { ...TIME_PARTS, timeZone: 'Asia/Kolkata' };
+
+/** Same instant as {@link fmtDateTime}, always in IST. */
+export function fmtDateTimeIst(value) {
   if (!value) return '—';
-  return new Date(value).toLocaleDateString('en-IN', { dateStyle: 'medium' });
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-IN', { ...IST_DATE_PARTS, ...IST_TIME_PARTS });
+}
+
+/** "12 Mar 2024" — only where there is genuinely no time, like a range label. */
+export function fmtDateOnly(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-IN', DATE_PARTS);
+}
+
+/** "10:00:45 pm" — the time half, when the date is already shown alongside. */
+export function fmtTime(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('en-IN', TIME_PARTS);
 }
 
 /** `MM/DD/YYYY`, the format the panel's period control displays. */

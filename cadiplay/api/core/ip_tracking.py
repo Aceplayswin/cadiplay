@@ -13,8 +13,11 @@ the rules change a few times a day.
 import ipaddress
 import logging
 
+from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
+
+from core import file_log_store
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,20 @@ def normalize_ip(value) -> str | None:
     return str(addr)
 
 
+def trusted_client_ip(request):
+    peer = normalize_ip(request.META.get('REMOTE_ADDR'))
+    trusted = settings.GRAPHQL_TRUSTED_PROXIES
+    if peer in trusted:
+        for hop in reversed(request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')):
+            address = normalize_ip(hop)
+            if not address:
+                break
+            peer = address
+            if peer not in trusted:
+                break
+    return peer
+
+
 def get_client_ip(request) -> str | None:
     """The best available address for whoever sent this request.
 
@@ -92,11 +109,14 @@ def _load_rules() -> dict:
         return cached
 
     from core.backoffice_models import BlockedIp
+    from tenants.state import LIVE_DB_ALIAS
 
     rules = {}
     now = timezone.now()
+    # The block list is live config and applies to demo traffic too; the demo
+    # database has no rules of its own.
     for rule_id, ip_address, status, expires_at, is_permanent in (
-        BlockedIp.objects.values_list(
+        BlockedIp.objects.using(LIVE_DB_ALIAS).values_list(
             'id', 'ip_address', 'status', 'expires_at', 'is_permanent'
         )
     ):
@@ -157,13 +177,12 @@ def enforce_ip(request) -> str | None:
 
 
 def record_login(request, *, user_id=None, admin_id=None, session_id=None) -> None:
-    """Write one ``login_history`` row — the trail the BO reports read.
+    """Append one login-history record — the trail the BO reports read.
 
     Never raises: a failure to record the trail must not stop someone signing
     in, so a broken write is logged and swallowed.
     """
     try:
-        from core.backoffice_models import LoginHistory
         from core.geo import detect_geo_from_ip
 
         ip = get_client_ip(request)
@@ -177,15 +196,15 @@ def record_login(request, *, user_id=None, admin_id=None, session_id=None) -> No
             except Exception:
                 country_code = None
 
-        LoginHistory.objects.create(
-            user_id=user_id,
-            admin_id=admin_id,
-            ip_address=ip,
-            user_agent=user_agent or None,
-            device_type=_device_type(user_agent),
-            country_code=country_code,
-            session_id=session_id,
-        )
+        file_log_store.append(file_log_store.LOGIN_HISTORY, {
+            'user_id': user_id,
+            'admin_id': admin_id,
+            'ip_address': ip,
+            'user_agent': user_agent or None,
+            'device_type': _device_type(user_agent),
+            'country_code': country_code,
+            'session_id': session_id,
+        })
     except Exception:
         logger.exception('failed to record login history')
 

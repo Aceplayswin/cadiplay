@@ -1,10 +1,10 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { Download, BarChart3, Globe2, Link2, Users } from 'lucide-react';
+import { Download, BarChart3, CalendarDays, Globe2, Link2, Users } from 'lucide-react';
 import { useAffiliateData } from '../../../hooks/useAffiliateData';
 import { affiliateDownload } from '../../../services/affiliateApi';
-import { usd, num, fmtDateShort } from '../../../lib/format';
+import { inr, num, fmtDateShort } from '../../../lib/format';
 import { toast } from '../../../lib/toast';
 
 
@@ -18,6 +18,12 @@ function preset(days) {
 
 // Range bounds are plain `YYYY-MM-DD` days with no time of day to show, so
 // this stays date-only — it is a boundary label, not an event timestamp.
+function isoDay(offset = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() - offset);
+  return d.toISOString().slice(0, 10);
+}
+
 function formatDate(value) {
   if (!value) return 'All time';
   return fmtDateShort(value);
@@ -45,11 +51,16 @@ export default function ReportsPage() {
     const params = new URLSearchParams({ breakdown: apiBreakdown });
     if (range.from) params.set('from', range.from);
     if (range.to) params.set('to', range.to);
+    // "All time" means all time. Without a start date the API falls back to
+    // the last 30 days. The daily timeline is capped server-side at 92 days.
+    if (!range.from && !range.to && apiBreakdown !== 'day') params.set('from', '2000-01-01');
     return params.toString();
   }, [apiBreakdown, range.from, range.to]);
 
+  // /reports/insights returns the same rows as /reports plus GGR, the CPA and
+  // revenue-share split, conversion, and a day-by-day breakdown.
   const { data, loading, error, reload } = useAffiliateData(
-    `/api/v1/affiliate/reports?${query}`,
+    `/api/v1/affiliate/reports/insights?${query}`,
     [query],
   );
 
@@ -61,6 +72,7 @@ export default function ReportsPage() {
       link: 'Link performance',
       subAffiliate: 'Sub-affiliate network',
       country: 'Country performance',
+      day: 'Daily timeline',
     };
     return {
       primary: titles[breakdown],
@@ -71,6 +83,10 @@ export default function ReportsPage() {
       totalB: totals.signups,
       totalC: totals.ftds,
       totalD: totals.commission,
+      ggr: totals.ggr ?? 0,
+      cpa: totals.cpa ?? 0,
+      revshare: totals.revshare ?? 0,
+      conversion: totals.conversion_pct ?? 0,
     };
   }, [data, breakdown]);
 
@@ -82,7 +98,11 @@ export default function ReportsPage() {
         primary: item.clicks,
         secondary: item.signups,
         tertiary: item.ftds,
-        extra: usd(item.commission),
+        extra: inr(item.commission),
+        ggr: item.ggr ?? 0,
+        cpa: item.cpa ?? 0,
+        revshare: item.revshare ?? 0,
+        conversion: item.conversion_pct ?? 0,
       })),
     [records],
   );
@@ -99,7 +119,7 @@ export default function ReportsPage() {
     try {
       const stamp = new Date().toISOString().slice(0, 10);
       await affiliateDownload(
-        `/api/v1/affiliate/reports/export?${query}`,
+        `/api/v1/affiliate/reports/insights/export?${query}`,
         `affiliate-report-${apiBreakdown}-${stamp}.csv`,
       );
     } catch (err) {
@@ -119,7 +139,7 @@ export default function ReportsPage() {
             Reports
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Export performance breakdowns by link, sub-affiliate, or country.
+            Export performance breakdowns by link, sub-affiliate, country, or day.
           </p>
         </div>
 
@@ -173,6 +193,24 @@ export default function ReportsPage() {
           {/* quick presets */}
           <div className="mt-4 flex flex-wrap gap-2">
             {[
+              ['Today', 'today'],
+              ['Yesterday', 'yesterday'],
+              ['This month', 'month'],
+            ].map(([label, key]) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => {
+                  if (key === 'today') setRange({ from: isoDay(0), to: isoDay(0) });
+                  else if (key === 'yesterday') setRange({ from: isoDay(1), to: isoDay(1) });
+                  else setRange({ from: `${isoDay(0).slice(0, 8)}01`, to: isoDay(0) });
+                }}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950/70 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-900 transition-all"
+              >
+                {label}
+              </button>
+            ))}
+            {[
               ['Last 7 days', 7],
               ['Last 30 days', 30],
               ['Last 90 days', 90],
@@ -202,7 +240,9 @@ export default function ReportsPage() {
           <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
             {range.from || range.to
               ? `${formatDate(range.from)} → ${formatDate(range.to)}`
-              : 'Showing all available history for the selected breakdown.'}
+              : breakdown === 'day'
+                ? 'The daily timeline covers the last 30 days. Pick dates for up to 92 days.'
+                : 'Showing all available history for the selected breakdown.'}
           </p>
         </div>
 
@@ -218,6 +258,7 @@ export default function ReportsPage() {
               { id: 'link', label: 'By link', icon: Link2 },
               { id: 'subAffiliate', label: 'By sub-affiliate', icon: Users },
               { id: 'country', label: 'By country', icon: Globe2 },
+              { id: 'day', label: 'By day', icon: CalendarDays },
             ].map((option) => {
               const active = breakdown === option.id;
 
@@ -239,6 +280,7 @@ export default function ReportsPage() {
                       {option.id === 'link' && 'Track campaign performance by each link.'}
                       {option.id === 'subAffiliate' && 'Compare sub-affiliates across your network.'}
                       {option.id === 'country' && 'See geography-based conversions and earnings.'}
+                      {option.id === 'day' && 'A day-by-day timeline of traffic, revenue and commission.'}
                     </p>
                   </div>
                 </button>
@@ -250,7 +292,7 @@ export default function ReportsPage() {
 
 
       {/* summary cards */}
-      <div className="grid gap-4 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80 p-5 shadow-sm">
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500 dark:text-slate-400">
             {summary.primary}
@@ -287,10 +329,22 @@ export default function ReportsPage() {
 
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80 p-5 shadow-sm">
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500 dark:text-slate-400">
-            Revenue
+            Commission
           </p>
           <p className="mt-3 text-3xl font-black font-display text-slate-900 dark:text-slate-100">
-            {usd(summary.totalD)}
+            {inr(summary.totalD)}
+          </p>
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+            CPA {inr(summary.cpa)} · Rev share {inr(summary.revshare)}
+          </p>
+        </div>
+
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80 p-5 shadow-sm">
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500 dark:text-slate-400">
+            Click to FTD
+          </p>
+          <p className="mt-3 text-3xl font-black font-display text-slate-900 dark:text-slate-100">
+            {summary.conversion}%
           </p>
         </div>
       </div>
@@ -305,6 +359,8 @@ export default function ReportsPage() {
                 ? 'Link performance'
                 : breakdown === 'subAffiliate'
                 ? 'Sub-affiliate network'
+                : breakdown === 'day'
+                ? 'Daily timeline'
                 : 'Country breakdown'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -312,13 +368,15 @@ export default function ReportsPage() {
                 ? 'Detailed metrics for each affiliate tracking link.'
                 : breakdown === 'subAffiliate'
                 ? 'Network performance of your downstream sub-affiliates.'
+                : breakdown === 'day'
+                ? 'Traffic, gaming revenue and commission for each day.'
                 : 'Conversion distribution across countries.'}
             </p>
           </div>
 
           <div className="inline-flex items-center gap-2 rounded-full bg-slate-100 dark:bg-slate-950/80 px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
             <BarChart3 className="w-4 h-4" />
-            Updated from mock system data
+            {data?.range ? `${formatDate(data.range.from)} → ${formatDate(data.range.to)}` : 'Live data'}
           </div>
         </div>
 
@@ -326,11 +384,15 @@ export default function ReportsPage() {
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-50 dark:bg-slate-950/40 border-b border-slate-200/40 dark:border-slate-800/60 text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider text-[10px]">
-                <th className="p-4">{breakdown === 'country' ? 'Country' : 'Name'}</th>
-                <th className="p-4">{breakdown === 'country' ? 'Referrals' : 'Clicks'}</th>
+                <th className="p-4">{breakdown === 'country' ? 'Country' : breakdown === 'day' ? 'Day' : 'Name'}</th>
+                <th className="p-4">Clicks</th>
                 <th className="p-4">Signups</th>
                 <th className="p-4">FTDs</th>
-                <th className="p-4">Revenue</th>
+                <th className="p-4">Click to FTD</th>
+                <th className="p-4">GGR</th>
+                <th className="p-4">CPA</th>
+                <th className="p-4">Rev share</th>
+                <th className="p-4">Commission</th>
               </tr>
             </thead>
 
@@ -338,7 +400,7 @@ export default function ReportsPage() {
               {rows.length > 0 ? (
                 rows.map((row) => (
                   <tr
-                    key={row.label}
+                    key={`${row.label}-${row.sub}`}
                     className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors"
                   >
                     <td className="p-4 font-semibold text-slate-900 dark:text-slate-100">
@@ -358,6 +420,18 @@ export default function ReportsPage() {
                     <td className="p-4 text-slate-600 dark:text-slate-300">
                       {num(row.tertiary)}
                     </td>
+                    <td className="p-4 text-slate-600 dark:text-slate-300">
+                      {row.conversion}%
+                    </td>
+                    <td className={`p-4 font-semibold ${row.ggr >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {inr(row.ggr)}
+                    </td>
+                    <td className="p-4 text-slate-600 dark:text-slate-300">
+                      {inr(row.cpa)}
+                    </td>
+                    <td className="p-4 text-slate-600 dark:text-slate-300">
+                      {inr(row.revshare)}
+                    </td>
                     <td className="p-4 font-semibold text-slate-900 dark:text-slate-100">
                       {row.extra}
                     </td>
@@ -366,7 +440,7 @@ export default function ReportsPage() {
               ) : (
                 <tr>
                   <td
-                    colSpan={5}
+                    colSpan={9}
                     className="p-8 text-center text-sm text-slate-400 dark:text-slate-500"
                   >
                     {loading

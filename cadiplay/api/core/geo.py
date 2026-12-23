@@ -1,7 +1,7 @@
 COUNTRY_CONFIG = {
     'IN': {
         'countryCode': 'IN',
-        'currency': 'USDT',
+        'currency': 'INR',
         'language': 'hi',
         'paymentMethods': ['upi', 'imps', 'bank_transfer', 'crypto'],
     },

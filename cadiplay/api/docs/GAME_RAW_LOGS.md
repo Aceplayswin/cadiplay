@@ -9,9 +9,9 @@ The Python pieces that implement it today are `core/game_logging.py`,
 These two files are the **wire record**: exactly what arrived, exactly what was
 decrypted, and exactly what was sent back. They are separate from
 `logs/games.log`, which is a short business summary (`launch_success`,
-`settled`, `rejected`, …), and separate from the `game_callback_logs` database
-table, which is a per-tenant audit that can be truncated or lost with that
-database. The files live on disk next to the API process and do not depend on
+`settled`, `rejected`, …), and separate from `logs/game_callbacks.log`, which
+is the structured per-tenant callback audit consumed by reports and replay
+tools. All three live on disk next to the API process and do not depend on
 MySQL.
 
 ---
@@ -291,9 +291,10 @@ Use `raw_games.*` to see what the provider sent. Use `games.log` to see what
 the wallet did with it. A settled round should be joinable by `serial_number`
 across `raw_games.json` (top-level field) and `games.log` (`serial=`).
 
-`game_callback_logs.raw_payload` is the same inbound body stored in MySQL,
-capped at 65535 characters, and it has no launch traffic and no joined ack.
-Do not treat the table as a substitute for the files.
+`game_callbacks.log` also carries the raw inbound body, capped at 65535
+characters, but it has no launch traffic and no joined acknowledgement. It is
+structured application state for reports and replay; `raw_games.*` remains the
+complete wire trace.
 
 ---
 

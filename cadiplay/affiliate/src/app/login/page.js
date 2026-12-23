@@ -89,17 +89,17 @@ export default function LoginPage() {
 
           <div>
 
-            <label className={labelClasses}>Email or Username</label>
+            <label className={labelClasses}>Email or Affiliate Code</label>
 
 
             <div className="relative">
               <Mail className="absolute left-4 top-3.5 h-4 w-4 text-slate-400" />
               <input
                 id="login-email"
-                /* Not type="email": the same field accepts a username. */
+                /* Not type="email": the same field accepts an affiliate code. */
                 type="text"
                 required
-                placeholder="alex@partner.com"
+                placeholder="alex@partner.com or DLR-XXXXXX"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className={inputClasses}

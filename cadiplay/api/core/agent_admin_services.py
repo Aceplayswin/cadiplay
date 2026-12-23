@@ -38,12 +38,12 @@ from decimal import Decimal
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
 
+from core import file_log_store
 from core.agent_models import (Agent, AgentAuditLog, AgentSettlement,
                                AgentTransfer)
 from core.agent_services import (ZERO, _money, _q, _validate_password, audit,
                                  get_program_settings, save_program_settings)
 from core.models import User, UserSetting, Wallet
-from core.money import present_currency
 from core.services import hash_password
 from tenants.state import tenant_atomic
 
@@ -79,14 +79,7 @@ def _actor_label(admin_id) -> str:
 
 
 def _staff_audit(agent_id, admin_id, action, **kwargs):
-    """Record a console action against the agent it was performed on.
-
-    ``agent_audit_logs.agent_id`` is nullable only from migration 005 onwards,
-    which is what lets a programme-wide change (settings) be recorded at all.
-    :func:`core.agent_services.audit` never raises, so on a database that
-    predates the migration the settings row is simply not written rather than
-    failing the request that earned it.
-    """
+    """Append a console action to the structured agent audit file."""
     audit(agent_id, action, actor_id=admin_id, actor_label=_actor_label(admin_id),
           **kwargs)
 
@@ -406,7 +399,7 @@ def get_agent_detail(agent_id: int) -> dict:
         'levels_below': agent.can_create_below,
         'depth': agent.depth,
         'tree_path': agent.tree_path,
-        'currency': present_currency(agent.currency),
+        'currency': agent.currency,
         'timezone': agent.timezone,
         'partnership': _q(agent.partnership),
         'commission_rate': _q(agent.commission_rate),
@@ -489,9 +482,11 @@ def get_agent_detail(agent_id: int) -> dict:
     detail['settlements'] = _settlement_rows(
         AgentSettlement.objects.filter(agent_id=agent.id).order_by('-created_at')[:100]
     )
-    detail['activity_log'] = _audit_rows(
-        AgentAuditLog.objects.filter(agent_id=agent.id).order_by('-created_at')[:100]
-    )
+    detail['activity_log'] = _audit_rows(file_log_store.records(
+        file_log_store.AGENT_AUDIT,
+        predicate=lambda row: row.get('agent_id') == agent.id,
+        newest_first=True,
+    )[:100])
     return detail
 
 
@@ -968,22 +963,24 @@ def update_settings(payload: dict, admin_id: int) -> dict:
 def _audit_rows(rows) -> list[dict]:
     rows = list(rows)
     agents = dict(
-        Agent.objects.filter(id__in={r.agent_id for r in rows if r.agent_id})
+        Agent.objects.filter(id__in={
+            r.get('agent_id') for r in rows if r.get('agent_id')
+        })
         .values_list('id', 'name')
     )
     return [
         {
-            'id': row.id,
-            'agent_id': row.agent_id,
-            'agent_name': agents.get(row.agent_id),
-            'actor_id': row.actor_id,
-            'actor_label': row.actor_label,
-            'action': row.action,
-            'target_type': row.target_type,
-            'target_id': row.target_id,
-            'metadata': row.metadata,
-            'ip': row.ip_address,
-            'created_at': _dt(row.created_at),
+            'id': row.get('id'),
+            'agent_id': row.get('agent_id'),
+            'agent_name': agents.get(row.get('agent_id')),
+            'actor_id': row.get('actor_id'),
+            'actor_label': row.get('actor_label'),
+            'action': row.get('action'),
+            'target_type': row.get('target_type'),
+            'target_id': row.get('target_id'),
+            'metadata': row.get('metadata'),
+            'ip': row.get('ip_address'),
+            'created_at': row.get('created_at'),
         }
         for row in rows
     ]
@@ -991,19 +988,18 @@ def _audit_rows(rows) -> list[dict]:
 
 def list_audit_log(*, agent_id=None, action=None, date_from=None, date_to=None,
                    limit=100, offset=0) -> dict:
-    qs = AgentAuditLog.objects.all()
-    if agent_id:
-        qs = qs.filter(agent_id=agent_id)
-    if action:
-        qs = qs.filter(action__icontains=action)
-    if date_from:
-        qs = qs.filter(created_at__gte=date_from)
-    if date_to:
-        qs = qs.filter(created_at__lte=date_to)
-
-    total = qs.count()
+    rows = file_log_store.records(
+        file_log_store.AGENT_AUDIT,
+        predicate=lambda row: (
+            (not agent_id or row.get('agent_id') == agent_id)
+            and (not action or action.lower() in (row.get('action') or '').lower())
+            and file_log_store.in_range(row, date_from, date_to)
+        ),
+        newest_first=True,
+    )
+    total = len(rows)
     return {
-        'records': _audit_rows(qs.order_by('-created_at')[offset:offset + limit]),
+        'records': _audit_rows(file_log_store.window(rows, offset, limit)),
         'total': total,
         'limit': limit,
         'offset': offset,

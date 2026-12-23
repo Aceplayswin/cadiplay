@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Inbox, Check, X, Info } from 'lucide-react';
 import {
   AdminShell,
@@ -12,18 +12,23 @@ import {
   Input,
   Select,
   Textarea,
+  DateRangeInput,
   ErrorState,
   toast,
   fmtDate,
   useAdminData,
 } from '@/components/admin/AdminShell';
 import { adminApi } from '@/services/adminApi';
+import { StatusChips } from '@/components/admin/DetailUI';
+import { useNotificationRefresh } from '@/services/adminNotifications';
 
 export default function AffiliateApplicationsPage() {
   const { data, loading, error, reload } = useAdminData(
     '/api/v1/admin/affiliates/applications',
     [],
   );
+  // A new application lands in the list without the operator refreshing.
+  useNotificationRefresh('affiliate_application', () => reload({ silent: true }));
   const { data: settings } = useAdminData('/api/v1/admin/affiliates/settings', []);
 
   const [approveRow, setApproveRow] = useState(null);
@@ -35,6 +40,35 @@ export default function AffiliateApplicationsPage() {
   const [busy, setBusy] = useState(false);
 
   const items = data?.records ?? [];
+
+  // Toolbar filters (client-side, same rows): status chips with counts + date
+  // range — replaces the old column filter drawer.
+  const [status, setStatus] = useState('all');
+  const [range, setRange] = useState({ from: '', to: '' });
+  const STATUS_CHIPS = [
+    ['all', 'All'],
+    ['pending', 'Pending', 'bg-amber-400'],
+    ['info_requested', 'Info requested', 'bg-sky-400'],
+    ['approved', 'Approved', 'bg-emerald-400'],
+    ['rejected', 'Rejected', 'bg-rose-400'],
+  ];
+  const inRange = (r) => {
+    const d = r.applied_at ? String(r.applied_at).slice(0, 10) : '';
+    if (range.from && (!d || d < range.from)) return false;
+    if (range.to && (!d || d > range.to)) return false;
+    return true;
+  };
+  const dated = useMemo(() => items.filter(inRange), [items, range]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shown = useMemo(
+    () => (status === 'all' ? dated : dated.filter((r) => r.status === status)),
+    [dated, status],
+  );
+  const chipItems = STATUS_CHIPS.map(([key, label, dot]) => ({
+    key,
+    label,
+    dot,
+    count: key === 'all' ? dated.length : dated.filter((r) => r.status === key).length,
+  }));
 
   /**
    * Approval is the moment commercial terms are actually decided, so it opens a
@@ -50,6 +84,9 @@ export default function AffiliateApplicationsPage() {
       cpaAmount: settings?.default_cpa_amount ?? 500,
       overrideRate: row.proposed_override_rate || settings?.default_override_rate || 5,
       tierLabel: 'Bronze',
+      minDeposit: settings?.default_min_deposit ?? 4000,
+      minRedeposits: settings?.default_min_redeposits ?? 5,
+      qualificationPeriodDays: settings?.default_qualification_period_days ?? 15,
     });
   };
 
@@ -112,6 +149,7 @@ export default function AffiliateApplicationsPage() {
   const columns = [
     {
       key: 'name',
+      sticky: true, // pinned left while the table scrolls sideways
       label: 'Applicant',
       render: (r) => (
         <div>
@@ -136,18 +174,11 @@ export default function AffiliateApplicationsPage() {
           <span className="text-slate-600">Direct</span>
         ),
     },
-    { key: 'applied_at', label: 'Date', render: (r) => fmtDate(r.applied_at), filter: 'date' },
+    { key: 'applied_at', label: 'Date', render: (r) => fmtDate(r.applied_at) },
     {
       key: 'status',
       label: 'Status',
       render: (r) => <StatusBadge status={r.status} />,
-      filter: 'select',
-      filterOptions: [
-        { value: 'pending', label: 'Pending' },
-        { value: 'approved', label: 'Approved' },
-        { value: 'rejected', label: 'Rejected' },
-        { value: 'info_requested', label: 'Info Requested' },
-      ],
     },
     {
       key: 'actions',
@@ -186,16 +217,32 @@ export default function AffiliateApplicationsPage() {
       subtitle={`${data?.summary?.pending ?? 0} pending review`}
     >
       <DataTable
+        stickyHeader
+        mobileCard="auto"
         columns={columns}
-        rows={items}
+        rows={shown}
         loading={loading}
+        toolbar={
+          <>
+            <StatusChips items={chipItems} value={status} onChange={setStatus} />
+            <DateRangeInput
+              label="Date"
+              from={range.from}
+              to={range.to}
+              onFromChange={(e) => setRange((v) => ({ ...v, from: e.target.value }))}
+              onToChange={(e) => setRange((v) => ({ ...v, to: e.target.value }))}
+              fromMax={range.to || undefined}
+              toMin={range.from || undefined}
+            />
+          </>
+        }
         searchable
         searchKeys={['name', 'email', 'company']}
         searchPlaceholder="Search by name, email, company…"
         noun="application"
         pageSize={15}
         emptyIcon={Inbox}
-        emptyMessage="No pending applications"
+        emptyMessage={status === 'all' ? 'No applications' : 'No applications with this status'}
         emptyHint="New affiliate applications will appear here."
       />
 
@@ -248,7 +295,7 @@ export default function AffiliateApplicationsPage() {
                 )}
 
                 {terms.commissionType !== 'revenue_share' && (
-                  <Field label="CPA amount (USDT)">
+                  <Field label="CPA amount (₹)">
                     <Input
                       type="number"
                       min="0"
@@ -287,6 +334,39 @@ export default function AffiliateApplicationsPage() {
                   </Field>
                 )}
               </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <Field label="Minimum deposit (₹)">
+                  <Input
+                    type="number"
+                    min="0"
+                    value={terms.minDeposit}
+                    onChange={(e) => setTerms({ ...terms, minDeposit: e.target.value })}
+                  />
+                </Field>
+                <Field label="Within first (deposits)">
+                  <Input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={terms.minRedeposits}
+                    onChange={(e) => setTerms({ ...terms, minRedeposits: e.target.value })}
+                  />
+                </Field>
+                <Field label="Qualification period (days)">
+                  <Input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={terms.qualificationPeriodDays}
+                    onChange={(e) => setTerms({ ...terms, qualificationPeriodDays: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <p className="text-xs text-slate-500">
+                Commission is processed only once the player&apos;s deposits reach this amount
+                within their first this-many deposits, inside this many days of signup.
+              </p>
             </>
           )}
         </form>
@@ -342,8 +422,7 @@ export default function AffiliateApplicationsPage() {
           <p className="text-sm text-slate-400">
             Rejecting application from <span className="font-semibold text-white">{rejectRow?.name}</span> ({rejectRow?.company || 'No company'}).
           </p>
-          {/* Required: the applicant is shown this, and "rejected, no reason"
-              generates a support ticket every time. */}
+          {/* Required because the applicant is shown this reason. */}
           <Field label="Rejection reason">
             <Textarea
               rows={3}

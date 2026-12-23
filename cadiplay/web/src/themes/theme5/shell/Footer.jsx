@@ -54,11 +54,11 @@ const QUICK_NAV = [
   { label: 'Promotions', href: '/promotions' },
 ];
 
-const PAYMENTS = ['UPI', 'GPay', 'PhonePe', 'Net Banking', 'Paytm'];
+const PAYMENTS = ['UPI', 'GPay', 'PhonePe', 'Net Banking', 'Paytm', 'Crypto'];
 
 export function Theme5Footer() {
   const branding = useBranding();
-  const name = branding.product_name || 'CADIPLAY';
+  const name = branding.product_name || 'MAHAKAL WORLD';
 
   return (
     <footer className="overflow-hidden rounded-xl bg-white px-6 py-5 shadow-sm">
@@ -90,6 +90,14 @@ export function Theme5Footer() {
               {p}
             </span>
           ))}
+          <a
+    href="https://affiliate.mahakalworld.com/"
+    target="_blank"
+    rel="noopener noreferrer"
+    className="rounded-md bg-[#22a34a] px-3 py-1.5 text-[0.65rem] font-black uppercase tracking-wide text-white shadow-sm transition hover:bg-[#16823a]"
+  >
+    Become an Affiliate
+  </a>
         </div>
 
         {/* Pushed to the far end on wide screens; wraps inline when narrow. */}

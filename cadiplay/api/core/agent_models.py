@@ -1,5 +1,4 @@
 """ORM models for the agent panel.
-
 Split out of ``core/models.py`` for the same two reasons ``affiliate_models.py``
 was: an agent is a distinct trust boundary — not a player, not staff, not a
 marketing partner — and these models would otherwise crowd a file that is
@@ -14,9 +13,8 @@ Two rules make that re-export safe and must not be broken:
 * every model declares ``app_label = 'core'`` explicitly, since Django cannot
   infer it from a module that is not the app's ``models`` module.
 
-Tables come from ``database/init.sql``
-(migrations are disabled product-wide via ``MIGRATION_MODULES``), so field
-definitions here describe existing columns rather than create them.
+The initial migration adopts the legacy MySQL tables. Subsequent model
+changes use versioned migrations in ``core/migrations``.
 """
 
 from django.db import models
@@ -26,9 +24,6 @@ __all__ = [
     'AgentTransfer',
     'AgentSettlement',
     'AgentAuditLog',
-    'SportEvent',
-    'SportMarket',
-    'SportBet',
 ]
 
 
@@ -117,7 +112,7 @@ class Agent(models.Model):
     must_change_password = models.BooleanField(default=False)
 
     timezone = models.CharField(max_length=64, default='Asia/Kolkata')
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     contact_email = models.CharField(max_length=255, null=True, blank=True)
     contact_phone = models.CharField(max_length=20, null=True, blank=True)
 
@@ -256,7 +251,7 @@ class AgentSettlement(models.Model):
 
 
 class AgentAuditLog(models.Model):
-    """Everything an agent does to an account below it."""
+    """Compatibility shape and target constants for agent_audit.log."""
 
     class TargetType(models.TextChoices):
         AGENT = 'agent', 'Agent'
@@ -269,10 +264,9 @@ class AgentAuditLog(models.Model):
     # Nullable from migration 005: a console action on the programme itself —
     # a settings change, or the deletion of the very agent it concerns — belongs
     # in this trail but has no surviving agent row to hang off.
-    agent = models.ForeignKey(
-        Agent, on_delete=models.CASCADE, db_column='agent_id',
-        related_name='audit_logs', null=True, blank=True,
-    )
+    # Compatibility shape for archived records only; no reverse relation to a
+    # table that no longer exists in MySQL.
+    agent_id = models.BigIntegerField(null=True, blank=True)
     actor_id = models.BigIntegerField(null=True, blank=True)
     actor_label = models.CharField(max_length=100, null=True, blank=True)
     action = models.CharField(max_length=60)
@@ -287,147 +281,4 @@ class AgentAuditLog(models.Model):
     class Meta:
         app_label = 'core'
         db_table = 'agent_audit_logs'
-
-
-# ---------------------------------------------------------------------------
-# Exchange sportsbook
-# ---------------------------------------------------------------------------
-
-class SportEvent(models.Model):
-    """A fixture. ``sport`` is free text because the feed's sport list grows."""
-
-    class Status(models.TextChoices):
-        UPCOMING = 'upcoming', 'Upcoming'
-        IN_PLAY = 'in_play', 'In play'
-        CLOSED = 'closed', 'Closed'
-        SETTLED = 'settled', 'Settled'
-        ABANDONED = 'abandoned', 'Abandoned'
-
-    id = models.BigAutoField(primary_key=True)
-    sport = models.CharField(max_length=40)
-    event_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
-    name = models.CharField(max_length=200)
-    competition = models.CharField(max_length=150, null=True, blank=True)
-    start_time = models.DateTimeField(null=True, blank=True)
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.UPCOMING
-    )
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'sport_events'
-
-    def __str__(self):
-        return self.name
-
-
-class SportMarket(models.Model):
-    """One market on an event — what the panel groups its P&L report by."""
-
-    class MarketType(models.TextChoices):
-        MATCH_ODDS = 'match_odds', 'Match Odds'
-        BOOKMAKER = 'bookmaker', 'Bookmaker'
-        FANCY = 'fancy', 'Fancy'
-        TOSS = 'toss', 'Toss'
-        TIED_MATCH = 'tied_match', 'Tied Match'
-        OTHER = 'other', 'Other'
-
-    class Status(models.TextChoices):
-        OPEN = 'open', 'Open'
-        SUSPENDED = 'suspended', 'Suspended'
-        CLOSED = 'closed', 'Closed'
-        SETTLED = 'settled', 'Settled'
-
-    id = models.BigAutoField(primary_key=True)
-    event = models.ForeignKey(
-        SportEvent, on_delete=models.CASCADE, db_column='event_id',
-        related_name='markets',
-    )
-    market_key = models.CharField(max_length=64, null=True, blank=True)
-    name = models.CharField(max_length=150)
-    market_type = models.CharField(
-        max_length=20, choices=MarketType.choices, default=MarketType.MATCH_ODDS
-    )
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.OPEN
-    )
-    winning_selection = models.CharField(max_length=150, null=True, blank=True)
-    settled_at = models.DateTimeField(null=True, blank=True)
-    # My Market: pinned by an operator to watch (added in migration 009).
-    is_favourite = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'sport_markets'
-
-    def __str__(self):
-        return self.name
-
-
-class SportBet(models.Model):
-    """One stake on one market.
-
-    Every money column is signed from the HOUSE's point of view, so the reports
-    can ``Sum()`` straight out of the database without a CASE per row:
-    ``profit_loss`` positive means the house won it.
-
-    ``agent_id`` is denormalised off ``user_settings`` at placement time — it is
-    what every report groups by, and moving a player to another agent tomorrow
-    must not silently rewrite yesterday's history.
-    """
-
-    class Side(models.TextChoices):
-        BACK = 'back', 'Back'
-        LAY = 'lay', 'Lay'
-
-    class Status(models.TextChoices):
-        OPEN = 'open', 'Open'
-        WON = 'won', 'Won'
-        LOST = 'lost', 'Lost'
-        VOID = 'void', 'Void'
-        CANCELLED = 'cancelled', 'Cancelled'
-
-    # Anything not in here is still running and contributes exposure, not P&L.
-    SETTLED_STATUSES = (Status.WON, Status.LOST, Status.VOID)
-
-    id = models.BigAutoField(primary_key=True)
-    user = models.ForeignKey(
-        'core.User', on_delete=models.CASCADE, db_column='user_id',
-        related_name='sport_bets',
-    )
-    agent_id = models.BigIntegerField(null=True, blank=True)
-    event = models.ForeignKey(
-        SportEvent, on_delete=models.CASCADE, db_column='event_id',
-        related_name='bets',
-    )
-    market = models.ForeignKey(
-        SportMarket, on_delete=models.CASCADE, db_column='market_id',
-        related_name='bets',
-    )
-    selection_name = models.CharField(max_length=150, null=True, blank=True)
-    side = models.CharField(max_length=10, choices=Side.choices, default=Side.BACK)
-    odds = models.DecimalField(max_digits=10, decimal_places=4, default=0)
-    run_line = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True
-    )
-    stake = models.DecimalField(max_digits=18, decimal_places=2)
-    liability = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    potential_win = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    exposure = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    profit_loss = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    commission = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.OPEN
-    )
-    ip_address = models.CharField(max_length=45, null=True, blank=True)
-    placed_at = models.DateTimeField(null=True, blank=True)
-    settled_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'core'
-        db_table = 'sport_bets'
+        managed = False

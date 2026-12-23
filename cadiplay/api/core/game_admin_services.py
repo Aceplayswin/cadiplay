@@ -98,7 +98,7 @@ def get_game_statistics() -> dict:
 
 def get_pnl_series(days: int = 7) -> list[dict]:
     """Daily bet/win/GGR series for the dashboard chart."""
-    today = timezone.now().date()
+    today = timezone.localdate()
     series = []
     for offset in range(days - 1, -1, -1):
         day = today - timedelta(days=offset)

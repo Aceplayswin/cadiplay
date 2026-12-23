@@ -6,6 +6,7 @@ date-range parsing, player labels) do most of the work and each screen
 function is just its own filter set plus a row shape.
 """
 
+from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -13,7 +14,7 @@ from django.db.models import Avg, Count, F, Q, Sum
 from django.db.models.functions import TruncDate, TruncMonth
 from django.utils import timezone
 
-from core.money import present_currency
+from core import file_log_store
 from core.models import (
     Game,
     GameProvider,
@@ -28,15 +29,10 @@ from core.models import (
 from core.ip_tracking import invalidate_rules_cache, normalize_ip
 from core.backoffice_models import (
     BlockedIp,
-    CashierQueueItem,
-    LoginHistory,
-    MailConfiguration,
-    MailTemplate,
     PaymentBinRule,
     PaymentFrontendRule,
     PaymentMethod,
     PaymentProvider,
-    PaymentProviderMethod,
     StaffGroup,
     StaffGroupPermission,
 )
@@ -287,23 +283,25 @@ def players_online(params):
         .distinct()
     )
     user_ids = set(recent)
-    # A player who logged in but has not launched a game is online too.
-    user_ids |= set(
-        LoginHistory.objects.filter(created_at__gte=since, user_id__isnull=False)
-        .values_list('user_id', flat=True)
-        .distinct()
+    login_rows = file_log_store.records(
+        file_log_store.LOGIN_HISTORY,
+        predicate=lambda row: (
+            row.get('user_id') is not None
+            and file_log_store.in_range(row, start=since)
+        ),
     )
+    # A player who logged in but has not launched a game is online too.
+    user_ids |= {row.get('user_id') for row in login_rows}
 
     users = list(_player_qs().filter(id__in=user_ids).order_by('-last_login_at'))
     settings = _settings_map(u.id for u in users)
     wallets = _wallet_map(u.id for u in users)
 
-    login_counts = dict(
-        LoginHistory.objects.filter(user_id__in=user_ids)
-        .values('user_id')
-        .annotate(n=Count('id'))
-        .values_list('user_id', 'n')
+    all_login_rows = file_log_store.records(
+        file_log_store.LOGIN_HISTORY,
+        predicate=lambda row: row.get('user_id') in user_ids,
     )
+    login_counts = Counter(row.get('user_id') for row in all_login_rows)
     deposit_totals = dict(
         Transaction.objects.filter(
             user_id__in=user_ids, type='deposit', status='completed'
@@ -329,7 +327,7 @@ def players_online(params):
             'logins': login_counts.get(u.id, 0),
             'deposits': 'Yes' if deposit_totals.get(u.id) else 'No',
             'balance': _f(wallet.main_balance) if wallet else 0.0,
-            'currency': present_currency(prefs.currency if prefs else None),
+            'currency': prefs.currency if prefs else 'INR',
         })
     limit, offset = paging(params)
     return {
@@ -448,6 +446,7 @@ def list_bonuses(params):
         'is_public': b.is_public,
         'priority': b.priority,
         'affiliate_id': b.affiliate_id,
+        'affiliate_rule': b.affiliate_rule,
         'is_new_player_only': b.is_new_player_only,
         'new_player_days': b.new_player_days,
         'total_awarded': _f(b.total_awarded),
@@ -547,7 +546,6 @@ def bonus_eligibility(bonus_id, username):
     an operator looking at a refused redemption wants the whole picture.
     """
     from core.models import Bonus, UserBonus
-    from core.backoffice_models import BonusExcludedAffiliate
     from core import bonus_services
 
     username = (username or '').strip()
@@ -589,12 +587,16 @@ def bonus_eligibility(bonus_id, username):
     if bonus.total_budget is not None and bonus.total_awarded >= bonus.total_budget:
         reasons.append('Bonus budget is exhausted')
 
-    # Excluded affiliates.
-    if prefs and prefs.affiliate_id:
-        if BonusExcludedAffiliate.objects.filter(
-            bonus_id=bonus.id, affiliate_id=prefs.affiliate_id
-        ).exists():
-            reasons.append(f'Player\'s affiliate ({prefs.affiliate_id}) is excluded')
+    # Affiliate filter — the same rule the engine refuses on.
+    player_affiliate = prefs.affiliate_id if prefs else None
+    if bonus_services.affiliate_rule_error(bonus, player_affiliate):
+        if bonus.affiliate_rule == Bonus.AffiliateRule.INCLUDE:
+            reasons.append(
+                f'Bonus is limited to selected affiliates; player\'s affiliate is '
+                f'{player_affiliate or "none (direct signup)"}'
+            )
+        else:
+            reasons.append(f'Player\'s affiliate ({player_affiliate}) is excluded')
 
     # Old players excluded: the same cutoff the engine refuses on.
     cutoff = bonus_services.old_player_cutoff(bonus, now)
@@ -665,6 +667,7 @@ def list_game_order(params):
         'provider': g.provider.name if g.provider_id else None,
         'provider_id': g.provider_id,
         'sort_order': g.sort_order,
+        'thumbnail_url': g.thumbnail_url,
         'label': f'{g.name} ({g.provider.name if g.provider_id else "—"}) - {g.id}',
     })
 

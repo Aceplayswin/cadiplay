@@ -17,7 +17,6 @@ import { useDepositMethods } from '@/hooks/useDepositMethods';
 import { ReceivingDetails } from '@/components/payments/ReceivingDetails';
 import { amountWithinLimits, hasDestination, methodDescription } from '@/lib/paymentDestination';
 import { T5Card, t5Input, t5BtnPrimary, T5FormPage } from '../components/ui';
-import { formatAmountNumber, toDisplayAmount, toStoredAmount } from '@/lib/money';
 
 const QUICK_AMOUNTS = [500, 1000, 2500, 5000, 10000];
 
@@ -49,6 +48,9 @@ export default function Theme5Deposit() {
   const [method, setMethod] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  // One request at a time, same as withdrawals: the form stays locked until
+  // the open deposit is approved or rejected.
+  const [hasPending, setHasPending] = useState(false);
   // UTR / reference the player copies out of their payment app.
   const [reference, setReference] = useState('');
   const [submitError, setSubmitError] = useState('');
@@ -69,12 +71,11 @@ export default function Theme5Deposit() {
   } = useDepositMethods(isHydrated && Boolean(token));
 
   const numAmount = parseFloat(amount) || 0;
-  const storedAmount = toStoredAmount(numAmount);
   const selectedMethod = methods.find((pm) => pm.code === method) ?? null;
   // Every admin-configured method is paid manually, so proof is always asked
   // for once a method is chosen.
   const needsProof = Boolean(selectedMethod);
-  const limit = amountWithinLimits(selectedMethod, storedAmount);
+  const limit = amountWithinLimits(selectedMethod, numAmount);
 
   useEffect(() => {
     hydrate();
@@ -83,6 +84,15 @@ export default function Theme5Deposit() {
   useEffect(() => {
     if (isHydrated && !token) router.replace('/login');
   }, [isHydrated, token, router]);
+
+  const loadPending = () =>
+    api('/api/v1/wallet')
+      .then((w) => setHasPending(Boolean(w?.hasPendingDeposit)))
+      .catch(() => {});
+
+  useEffect(() => {
+    if (token) loadPending();
+  }, [token]);
 
   // A method the admin has since disabled must not stay selected.
   useEffect(() => {
@@ -146,14 +156,14 @@ export default function Theme5Deposit() {
   };
 
   const submit = async () => {
-    if (!selectedMethod) return;
+    if (!selectedMethod || hasPending) return;
     setLoading(true);
     setSubmitError('');
     try {
       const res = await api('/api/v1/wallet/deposit', {
         method: 'POST',
         body: JSON.stringify({
-          amount: storedAmount,
+          amount: numAmount,
           paymentMethod: selectedMethod.code,
           referenceNumber: reference.trim() || null,
           paymentProofUrl: proofUrl || null,
@@ -161,6 +171,7 @@ export default function Theme5Deposit() {
         }),
       });
       setResult(res);
+      setHasPending(true);
       // Clear the form: the request is queued and the same screenshot must not
       // be submitted again by accident.
       setAmount('');
@@ -175,13 +186,15 @@ export default function Theme5Deposit() {
       setSubmitError(msg);
     } finally {
       setLoading(false);
+      loadPending();
     }
   };
 
   const canSubmit =
     !loading &&
     !uploading &&
-    storedAmount > 0 &&
+    !hasPending &&
+    numAmount > 0 &&
     Boolean(selectedMethod) &&
     limit.ok &&
     (!needsProof || Boolean(proofUrl));
@@ -194,8 +207,14 @@ export default function Theme5Deposit() {
         { label: 'Withdrawals', href: '/withdraw' },
       ]}
     >
+      {hasPending ? (
+        <p className="mt-4 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-700">
+          You have a deposit request awaiting approval. You can place a new
+          request once it has been approved or rejected.
+        </p>
+      ) : null}
       <T5Card className="mt-4 p-6">
-        <label className="text-sm text-[#64748b]">Enter Amount (USDT)</label>
+        <label className="text-sm text-[#64748b]">Enter Amount (₹)</label>
         <input
           type="number"
           value={amount}
@@ -208,10 +227,10 @@ export default function Theme5Deposit() {
             <button
               key={a}
               type="button"
-              onClick={() => setAmount(String(toDisplayAmount(a)))}
+              onClick={() => setAmount(String(a))}
               className="rounded-lg border border-black/10 bg-white px-4 py-2 text-sm font-bold text-[#0f1b33] shadow-sm transition hover:border-[#1d4ed8] hover:text-[#1d4ed8]"
             >
-              USDT {formatAmountNumber(a)}
+              ₹{a.toLocaleString('en-IN')}
             </button>
           ))}
         </div>
@@ -368,7 +387,13 @@ export default function Theme5Deposit() {
         disabled={!canSubmit}
         className={`${t5BtnPrimary} mt-4 w-full`}
       >
-        {loading ? 'Processing...' : uploading ? 'Uploading screenshot…' : 'Submit deposit request'}
+        {hasPending
+          ? 'Deposit Pending Approval'
+          : loading
+            ? 'Processing...'
+            : uploading
+              ? 'Uploading screenshot…'
+              : 'Submit deposit request'}
       </button>
       {needsProof && !proofUrl && !uploading && (
         <p className="mt-2 text-center text-xs text-[#94a3b8]">

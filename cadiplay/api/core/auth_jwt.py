@@ -11,7 +11,11 @@ def _normalize_sub(sub: Any) -> int | str:
     return sub
 
 
-def sign_token(payload: dict[str, Any], tenant: str | None = None) -> str:
+def sign_token(
+    payload: dict[str, Any],
+    tenant: str | None = None,
+    expires_in: timedelta | None = None,
+) -> str:
     data = dict(payload)
     if 'sub' in data and data['sub'] is not None:
         data['sub'] = str(data['sub'])
@@ -19,7 +23,8 @@ def sign_token(payload: dict[str, Any], tenant: str | None = None) -> str:
     # the host header is absent (e.g. native mobile clients).
     if tenant is not None and 'tenant' not in data:
         data['tenant'] = tenant
-    data['exp'] = datetime.now(timezone.utc) + timedelta(days=settings.JWT_EXPIRY_DAYS)
+    lifetime = expires_in or timedelta(days=settings.JWT_EXPIRY_DAYS)
+    data['exp'] = datetime.now(timezone.utc) + lifetime
     return jwt.encode(data, settings.JWT_SECRET, algorithm='HS256')
 
 

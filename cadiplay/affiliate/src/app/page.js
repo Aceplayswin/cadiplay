@@ -3,7 +3,8 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { fetchProgram } from '../services/affiliateApi';
-import { usd } from '../lib/format';
+import LandingExtras from '../components/plus/LandingExtras';
+import { inr } from '../lib/format';
 import { useBranding } from '../hooks/useBranding';
 import {
   TrendingUp,
@@ -334,7 +335,7 @@ export default function LandingPage() {
                 </button>
                 <button onClick={() => setDealType('cpa')}
                   className={`flex-1 py-2 rounded-md text-xs font-bold transition-all ${dealType === 'cpa' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>
-                  {usd(cpaAmount)} CPA
+                  {inr(cpaAmount)} CPA
                 </button>
               </div>
             </div>
@@ -364,7 +365,7 @@ export default function LandingPage() {
                 <div>
                   <div className="flex justify-between text-sm mb-1.5">
                     <span className="text-slate-600">Avg. deposit</span>
-                    <span className="font-bold text-brand-600 font-display">{usd(avgDeposit)}</span>
+                    <span className="font-bold text-brand-600 font-display">{inr(avgDeposit)}</span>
                   </div>
                   <input type="range" min="50"
                     max="1000" step="25"
@@ -381,7 +382,7 @@ export default function LandingPage() {
                 <div>
                   <div className="text-[10px] text-slate-500 uppercase tracking-wider font-medium">Monthly Earnings</div>
                   <div className="text-3xl font-extrabold text-brand-600 font-display mt-1">
-                    {usd(estimatedEarnings)}
+                    {inr(estimatedEarnings)}
                   </div>
                 </div>
                 <Link href="/apply" className="px-5 py-2.5 text-xs font-bold text-black bg-gradient-to-r from-brand-400 to-brand-500 rounded-lg shadow-md hover:scale-105 transition-all shrink-0">
@@ -417,7 +418,7 @@ export default function LandingPage() {
 
 
 
-                icon: Zap, title: 'CPA Bounty', highlight: `Flat ${usd(cpaAmount)} / FTD`, featured: true,
+                icon: Zap, title: 'CPA Bounty', highlight: `Flat ${inr(cpaAmount)} / FTD`, featured: true,
                 points: ['Per-FTD payouts', 'High conversion rates', 'Custom thresholds']
               },
               {
@@ -472,7 +473,7 @@ export default function LandingPage() {
               { icon: '📊', title: 'Real-Time Analytics', desc: 'Track clicks, signups & earnings live' },
               { icon: '🔒', title: 'Guaranteed Payouts', desc: 'Weekly payments, never missed' },
               { icon: '🎨', title: 'Marketing Creatives', desc: 'Banners, links & QR codes ready' },
-              { icon: '🤝', title: 'VIP Managers', desc: 'Dedicated 1-on-1 partner support' },
+              { icon: '🛡️', title: 'Secure Platform', desc: 'Protected accounts and verified payouts' },
             ].map((f, i) => (
               <div key={i} className="p-4 rounded-xl border border-slate-200 bg-white/60 hover:border-brand-400/40 shadow-sm transition-all text-center">
                 <div className="text-2xl mb-2">{f.icon}</div>
@@ -524,6 +525,9 @@ export default function LandingPage() {
 
       {/* ─── FAQ Accordion ─── */}
 
+
+      {/* Tier ladder + manager contact, when the programme publishes them */}
+      <LandingExtras />
 
       <section className="py-16 border-t border-slate-200 bg-slate-100/10">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8">

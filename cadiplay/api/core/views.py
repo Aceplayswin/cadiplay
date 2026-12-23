@@ -12,10 +12,14 @@ from django.http import (
 )
 from django.db.utils import OperationalError, ProgrammingError
 from django.views.decorators.csrf import csrf_exempt
+
+from core.login_protection import login_challenges
 from django.views.decorators.http import require_http_methods
 
 from core import (
+    admin_notifications,
     admin_services,
+    bank_accounts,
     bonus_services,
     game_admin_services,
     game_logging,
@@ -27,11 +31,14 @@ from core.game_services import GameError
 from core.geo import detect_geo_from_ip
 from core.ip_tracking import IpBlocked, enforce_ip, get_client_ip, record_login
 from core.middleware import require_auth
-from core.models import AiCallLog, Transaction, User, UserSetting, Wallet
+from core.models import GameRound, Transaction, User, UserSetting, Wallet
+from core.repositories import GAME_TYPES
 from core.schema_errors import (
-    BONUSES_SCHEMA_MESSAGE, is_missing_column_error, schema_error_response,
+    BONUSES_SCHEMA_MESSAGE, PLAYER_BANK_ACCOUNTS_SCHEMA_MESSAGE,
+    is_missing_column_error, schema_error_response,
 )
 from services.branding import get_branding
+from tenants.state import DEMO_DB_ALIAS, get_current_db, use_db
 
 logger = logging.getLogger(__name__)
 
@@ -291,22 +298,30 @@ def register(request):
 @csrf_exempt
 @require_http_methods(['POST'])
 def demo_session(request):
+    # core/demo_middleware.py has already moved this request onto the demo
+    # database (or answered 503 if there is none to move to).
     try:
         return JsonResponse(services.create_demo_session(), status=201)
     except ValueError as e:
         return _error_response(e)
-    except Exception as e:
-        return _error_response(e, status=500)
+    except Exception:
+        logger.exception('demo session creation failed')
+        return JsonResponse(
+            {'error': 'Could not start a demo session, please try again'}, status=500,
+        )
 
 
 @csrf_exempt
 @require_http_methods(['POST'])
+@login_challenges
 def login(request):
     try:
         enforce_ip(request)
         body = _json_body(request)
-        result = services.login_user(body['phone'], body['password'])
-        record_login(request, user_id=result.get('userId'))
+        result = services.login_user(body['phone'], body['password'], request=request)
+        # A demo account's sign-in trail belongs with the account, in demo.
+        with use_db(DEMO_DB_ALIAS if result.get('demo') else get_current_db()):
+            record_login(request, user_id=result.get('userId'))
         return JsonResponse(result)
     except IpBlocked as e:
         return _error_response(e, 403)
@@ -406,7 +421,7 @@ def wallet_deposit(request):
             request.auth.sub,
             float(body['amount']),
             body['paymentMethod'],
-            body.get('currency', 'USD'),
+            body.get('currency', 'INR'),
             # Optional UTR / reference the user pastes from their payment app.
             reference_number=(body.get('referenceNumber') or body.get('reference_number')),
             # Screenshot the player uploaded first (see wallet_deposit_proof).
@@ -469,12 +484,60 @@ def wallet_withdraw(request):
             float(body['amount']),
             body['paymentMethod'],
             body.get('destination'),
+            # A saved account (core.bank_accounts) in place of typed details.
+            bank_account_id=body.get('bankAccountId'),
         )
         return JsonResponse(result, status=201)
+    except bank_accounts.BankAccountNotFound as e:
+        return _error_response(e, 404)
     except (KeyError, json.JSONDecodeError) as e:
         return _error_response(e)
     except ValueError as e:
         return _error_response(e)
+    except (OperationalError, ProgrammingError) as e:
+        if is_missing_column_error(e):
+            return schema_error_response(503, PLAYER_BANK_ACCOUNTS_SCHEMA_MESSAGE)
+        raise
+
+
+@csrf_exempt
+@require_auth(['user'])
+@require_http_methods(['GET', 'POST'])
+def wallet_bank_accounts(request):
+    """The player's saved withdrawal bank accounts: list them, or save one."""
+    try:
+        if request.method == 'GET':
+            return JsonResponse(bank_accounts.list_accounts(request.auth.sub))
+        return JsonResponse(
+            bank_accounts.create_account(request.auth.sub, _json_body(request)),
+            status=201,
+        )
+    except ValueError as e:  # includes json.JSONDecodeError
+        return _error_response(e)
+    except (OperationalError, ProgrammingError) as e:
+        if is_missing_column_error(e):
+            return schema_error_response(503, PLAYER_BANK_ACCOUNTS_SCHEMA_MESSAGE)
+        raise
+
+
+@csrf_exempt
+@require_auth(['user'])
+@require_http_methods(['PATCH', 'DELETE'])
+def wallet_bank_account_detail(request, account_id):
+    try:
+        if request.method == 'DELETE':
+            return JsonResponse(bank_accounts.delete_account(request.auth.sub, account_id))
+        return JsonResponse(
+            bank_accounts.update_account(request.auth.sub, account_id, _json_body(request))
+        )
+    except bank_accounts.BankAccountNotFound as e:
+        return _error_response(e, 404)
+    except ValueError as e:
+        return _error_response(e)
+    except (OperationalError, ProgrammingError) as e:
+        if is_missing_column_error(e):
+            return schema_error_response(503, PLAYER_BANK_ACCOUNTS_SCHEMA_MESSAGE)
+        raise
 
 
 @require_auth(['user'])
@@ -726,10 +789,27 @@ def games_launch(request):
 @require_auth(['user'])
 @require_http_methods(['GET'])
 def games_history(request):
-    """Paginated play/session history for the current user."""
+    """Paginated play/session history for the current user; ``?type=casino``
+    or ``?type=sports`` keeps one side only."""
     limit = int(request.GET.get('limit', 40))
     offset = int(request.GET.get('offset', 0))
-    return JsonResponse(game_services.get_play_history(request.auth.sub, limit, offset))
+    try:
+        game_type = _bet_game_type(request)
+    except ValueError as e:
+        return _error_response(e)
+    return JsonResponse(
+        game_services.get_play_history(request.auth.sub, limit, offset, game_type)
+    )
+
+
+def _bet_game_type(request):
+    """Bet history's ``?type=``: casino, sports, or all (empty)."""
+    raw = (request.GET.get('type') or '').strip().lower()
+    if raw in ('', 'all'):
+        return None
+    if raw not in GAME_TYPES:
+        raise ValueError('type must be casino, sports or all.')
+    return raw
 
 
 @require_auth(['user'])
@@ -750,8 +830,13 @@ def games_session_rounds(request, session_uid):
 @require_auth(['user'])
 @require_http_methods(['GET'])
 def games_pnl(request):
-    """Aggregate betting profit/loss for the current user."""
-    return JsonResponse(game_services.get_user_pnl(request.auth.sub))
+    """Aggregate betting profit/loss for the current user, for one game type
+    with ``?type=casino`` or ``?type=sports``."""
+    try:
+        game_type = _bet_game_type(request)
+    except ValueError as e:
+        return _error_response(e)
+    return JsonResponse(game_services.get_user_pnl(request.auth.sub, game_type))
 
 
 @require_http_methods(['GET'])
@@ -763,6 +848,15 @@ def games_big_wins(request):
         game_services.get_big_wins(limit, float(min_win) if min_win else None),
         safe=False,
     )
+
+
+def _callback_reply(payload: dict, status: int = 200):
+    """Return a callback ack and record the exact JSON that goes out."""
+    response = JsonResponse(payload, status=status)
+    game_logging.raw_callback_response(
+        response.content.decode('utf-8'), code=payload.get('code'),
+    )
+    return response
 
 
 @csrf_exempt
@@ -777,27 +871,20 @@ def games_callback(request):
         content_type=request.content_type,
     )
     try:
-        try:
-            envelope = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            # The aggregator may post the encrypted payload as a raw form field.
-            envelope = {'payload': request.POST.get('payload', raw)}
-        try:
-            ack = game_services.process_callback(envelope, raw_body=raw)
-            response = JsonResponse(ack)
-        except GameError as e:
-            # Provider-shaped error envelope (non-zero code) so the aggregator can
-            # retry/alert without us leaking internals.
-            response = JsonResponse({'code': 1, 'msg': str(e), 'payload': ''}, status=200)
-        except Exception as e:
-            game_logging.callback_error(f'{type(e).__name__}: {e}')
-            response = JsonResponse({'code': 1, 'msg': 'internal_error', 'payload': ''}, status=200)
-        game_logging.raw_callback_response(response.content)
-        return response
-    finally:
-        # A failure before the response is logged must not leave this record
-        # open for the next callback on this worker.
-        game_logging.flush_raw_json()
+        envelope = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        # The aggregator may post the encrypted payload as a raw form field.
+        envelope = {'payload': request.POST.get('payload', raw)}
+    try:
+        ack = game_services.process_callback(envelope, raw_body=raw)
+        return _callback_reply(ack)
+    except GameError as e:
+        # Provider-shaped error envelope (non-zero code) so the aggregator can
+        # retry/alert without us leaking internals.
+        return _callback_reply({'code': 1, 'msg': str(e), 'payload': ''})
+    except Exception as e:
+        game_logging.callback_error(f'{type(e).__name__}: {e}')
+        return _callback_reply({'code': 1, 'msg': 'internal_error', 'payload': ''})
 
 
 @require_http_methods(['GET'])
@@ -846,10 +933,11 @@ def geo_detect(request):
 # --- Admin ---
 @csrf_exempt
 @require_http_methods(['POST'])
+@login_challenges
 def admin_login(request):
     try:
         body = _json_body(request)
-        result = services.login_admin(body['username'], body['password'])
+        result = services.login_admin(body['username'], body['password'], request=request)
         record_login(request, admin_id=result.get('adminId'))
         return JsonResponse(result)
     except (KeyError, json.JSONDecodeError) as e:
@@ -1013,6 +1101,8 @@ def admin_transactions(request):
             request.GET.get('userId'),
             int(request.GET.get('limit', 50)),
             int(request.GET.get('offset', 0)),
+            date_from=_parse_date(request.GET.get('from') or request.GET.get('dateFrom')),
+            date_to=_parse_date(request.GET.get('to') or request.GET.get('dateTo')),
         ),
         safe=False,
     )
@@ -1042,6 +1132,9 @@ def admin_deposits_pending(request):
             limit=_query_limit(request),
             date_from=_parse_date(request.GET.get('dateFrom') or request.GET.get('from')),
             date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
+            # Regular deposits, every manual adjustment, or one manual kind.
+            category=request.GET.get('category') or None,
+            user_id=_cashier_player(request),
         )
     except ValueError as e:
         return _error_response(e)
@@ -1051,13 +1144,18 @@ def admin_deposits_pending(request):
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_deposits_counts(request):
-    return JsonResponse(
-        admin_services.count_cashier_requests(
-            Transaction.TxType.DEPOSIT,
-            date_from=_parse_date(request.GET.get('dateFrom') or request.GET.get('from')),
-            date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
+    try:
+        return JsonResponse(
+            admin_services.count_cashier_requests(
+                Transaction.TxType.DEPOSIT,
+                date_from=_parse_date(request.GET.get('dateFrom') or request.GET.get('from')),
+                date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
+                category=request.GET.get('category') or None,
+                user_id=_cashier_player(request),
+            )
         )
-    )
+    except ValueError as e:
+        return _error_response(e)
 
 
 @csrf_exempt
@@ -1507,27 +1605,23 @@ def admin_settings_update(request, setting_key):
         return _error_response(e)
 
 
-@require_auth(['admin'])
-@require_http_methods(['GET'])
-def admin_ai_calls(request):
-    return JsonResponse(
-        admin_services.list_ai_call_logs(
-            _query_limit(request),
-            int(request.GET.get('offset', 0)),
-        ),
-        safe=False,
-    )
-
-
 @csrf_exempt
 @require_auth(['admin'])
 @require_http_methods(['POST'])
 def admin_wallet_adjust(request, user_id):
+    """Manual add/deduct. ``wallet_category`` (real_money / bonus_money) is
+    required: the old ``balance_type`` field defaulted to main, which is how
+    bonus money ended up in the real-money wallet, so it is not read any more."""
     try:
         body = _json_body(request)
         return JsonResponse(
             admin_services.wallet_adjustment(
-                user_id, float(body['amount']), body.get('notes', '')
+                user_id,
+                body['amount'],
+                body.get('notes', ''),
+                body.get('wallet_category'),
+                admin_id=request.auth.sub,
+                ip=get_client_ip(request),
             )
         )
     except Wallet.DoesNotExist:
@@ -1560,6 +1654,7 @@ def admin_bet_history(request):
         date_from=_parse_date(request.GET.get('from')),
         date_to=_parse_date(request.GET.get('to')),
         search=request.GET.get('search'),
+        game_type=request.GET.get('gameType') or request.GET.get('type') or request.GET.get('category'),
     ))
 
 
@@ -1571,6 +1666,31 @@ def admin_bet_history_rounds(request, session_uid):
         return JsonResponse(admin_services.get_bet_history_rounds(session_uid))
     except ValueError as e:
         return _error_response(e, 404)
+
+
+@csrf_exempt
+@require_auth(['admin'])
+@require_http_methods(['POST'])
+def admin_bet_history_round_result(request, round_id):
+    """Set one round's result by hand (pending / won / lost).
+
+    The player's wallet moves by the difference, like a manual adjustment, so
+    it needs the role grant even though the page itself only needs view.
+    """
+    if not admin_services.admin_has_grant(request.auth.sub, 'bet_history', 'edit_result'):
+        return _error_response(ValueError('Your role cannot edit round results'), 403)
+    try:
+        return JsonResponse(
+            admin_services.set_round_result(round_id, _json_body(request), request.auth.sub)
+        )
+    except GameRound.DoesNotExist:
+        return _error_response(ValueError('Round not found'), 404)
+    except Wallet.DoesNotExist:
+        return _error_response(ValueError('Wallet not found'), 404)
+    except game_services.RoundChanged as e:
+        return _error_response(e, 409)
+    except ValueError as e:
+        return _error_response(e)
 
 
 @csrf_exempt
@@ -1593,6 +1713,32 @@ def admin_settle_stale_rounds(request):
 
 
 # --- Admin: manage admin (staff accounts) ---
+@require_auth(['admin'])
+@require_http_methods(['GET'])
+def admin_access_me(request):
+    """Pages and actions the signed-in console account may use."""
+    return JsonResponse(admin_services.access_for_admin(request.auth.sub))
+
+
+@require_auth(['admin'])
+@require_http_methods(['GET'])
+def admin_notifications_feed(request):
+    """New deposits, withdrawals and applications, polled by the open console.
+
+    ``after`` is the ``now`` of the previous answer (epoch ms); leave it out on
+    the first call. ``summary=1`` counts what arrived while the console was
+    closed instead of listing it. See core/admin_notifications.py.
+    """
+    try:
+        after = admin_notifications.parse_cursor(request.GET.get('after'))
+    except ValueError as e:
+        return _error_response(e)
+    summary = request.GET.get('summary') in ('1', 'true')
+    return JsonResponse(
+        admin_notifications.feed(request.auth.sub, after=after, summary=summary)
+    )
+
+
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_staff(request):
@@ -1643,7 +1789,8 @@ def admin_report_export(request, kind):
     date_to = _parse_date(request.GET.get('to'))
     member_id = (request.GET.get('memberId') or '').strip() or None
     try:
-        header, rows = admin_services.build_report(
+        # Deposits (and manual adjustments) add a Totals sheet to the xlsx.
+        sheets = admin_services.build_report_sheets(
             kind, date_from, date_to, member_id=member_id,
         )
     except ValueError as e:
@@ -1652,8 +1799,30 @@ def admin_report_export(request, kind):
     from core import data_export
     name = f'{kind}-{data_export.export_stamp()}'
     if fmt == 'csv':
+        _, header, rows = sheets[0]
         return _csv_response(name, header, rows)
-    return _xlsx_response(name, [(kind, header, rows)])
+    return _xlsx_response(name, sheets)
+
+
+@require_auth(['admin'])
+@require_http_methods(['GET'])
+def admin_report_preview(request, kind):
+    """One page of a report as JSON, for the on-screen sheet viewer.
+
+    Same filters and rows as the export, so what the viewer shows is exactly
+    what the download will hold.
+    """
+    offset, limit = _preview_window(request)
+    try:
+        header, rows = admin_services.build_report(
+            kind,
+            _parse_date(request.GET.get('from')),
+            _parse_date(request.GET.get('to')),
+            member_id=(request.GET.get('memberId') or '').strip() or None,
+        )
+    except ValueError as e:
+        return _error_response(e, 404)
+    return _preview_response(header, rows, offset, limit)
 
 
 # --- Admin: mobile app (APK) distribution ---
@@ -1720,6 +1889,7 @@ def admin_withdrawals_pending(request):
             date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
             # Admins read withdrawals latest-first, pending tab included.
             pending_oldest_first=False,
+            user_id=_cashier_player(request),
         )
     except ValueError as e:
         return _error_response(e)
@@ -1729,13 +1899,17 @@ def admin_withdrawals_pending(request):
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_withdrawals_counts(request):
-    return JsonResponse(
-        admin_services.count_cashier_requests(
-            Transaction.TxType.WITHDRAWAL,
-            date_from=_parse_date(request.GET.get('dateFrom') or request.GET.get('from')),
-            date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
+    try:
+        return JsonResponse(
+            admin_services.count_cashier_requests(
+                Transaction.TxType.WITHDRAWAL,
+                date_from=_parse_date(request.GET.get('dateFrom') or request.GET.get('from')),
+                date_to=_parse_date(request.GET.get('dateTo') or request.GET.get('to')),
+                user_id=_cashier_player(request),
+            )
         )
-    )
+    except ValueError as e:
+        return _error_response(e)
 
 
 @csrf_exempt
@@ -1804,13 +1978,6 @@ def ai_welcome_call(request):
         voice_executive_id=voice_id,
         brand=_brand_name(),
     )
-    AiCallLog.objects.create(
-        user_id=user_id,
-        voice_executive_id=voice_id,
-        duration_seconds=data.get('duration_seconds', 90),
-        transcript=data.get('transcript', ''),
-        status='completed',
-    )
     return JsonResponse(data)
 
 
@@ -1826,19 +1993,29 @@ def ai_chat(request):
     return JsonResponse(data)
 
 
-# --- Admin: whole-database export -------------------------------------------
-# The Reports screen lists every table and pre-joined combination here, and can
-# download any of them as CSV or XLSX, or the entire database as a ZIP of CSVs.
+# --- Admin: raw table export ------------------------------------------------
+# The Reports screen lists every table here, and can download any of them as
+# CSV or XLSX.
 
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_data_catalog(request):
-    """Every exportable table and combination, with row counts."""
+    """Every exportable table, with row counts."""
     from core import data_export
     return JsonResponse({
         'tables': data_export.list_tables(),
-        'combos': data_export.list_combos(),
     })
+
+
+def _cashier_player(request):
+    """The Deposits and Withdrawals pages' optional ``?userId=``: one player."""
+    raw = (request.GET.get('userId') or '').strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError('userId must be a player ID (a whole number).')
 
 
 def _query_limit(request):
@@ -1882,6 +2059,60 @@ def _xlsx_response(filename, sheets):
     return response
 
 
+PREVIEW_PAGE_DEFAULT = 100
+PREVIEW_PAGE_MAX = 1000
+
+
+def _preview_window(request):
+    """``(offset, limit)`` for a viewer page, clamped so a hand-edited URL
+    cannot ask for the whole database in one response."""
+    def num(name, default):
+        try:
+            return int(request.GET.get(name) or default)
+        except ValueError:
+            return default
+    offset = max(0, num('offset', 0))
+    limit = min(max(1, num('limit', PREVIEW_PAGE_DEFAULT)), PREVIEW_PAGE_MAX)
+    return offset, limit
+
+
+def _preview_response(header, rows, offset, limit):
+    """One page of ``rows`` as JSON.
+
+    Reads a single row past the page so the viewer knows whether a next page
+    exists without counting — counting would mean building the whole report,
+    and the report builders are generators precisely to avoid that.
+    """
+    from itertools import islice
+    from core import data_export
+    page = [
+        [data_export.cell(v) for v in row]
+        for row in islice(iter(rows), offset, offset + limit + 1)
+    ]
+    return JsonResponse({
+        'header': header,
+        'rows': page[:limit],
+        'offset': offset,
+        'limit': limit,
+        'hasMore': len(page) > limit,
+    })
+
+
+@require_auth(['admin'])
+@require_http_methods(['GET'])
+def admin_data_table_preview(request, key):
+    """One page of a table as JSON, for the on-screen sheet viewer."""
+    from core import data_export
+    offset, limit = _preview_window(request)
+    try:
+        # The builder only knows "first N", so fetch through the end of this
+        # page (plus the look-ahead row) and let the slice drop the rest.
+        header, rows = data_export.build_table(key, limit=offset + limit + 1)
+    except ValueError as e:
+        return _error_response(e, 404)
+    return _preview_response(header, rows, offset, limit)
+
+
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_data_table_export(request, key):
@@ -1898,53 +2129,3 @@ def admin_data_table_export(request, key):
     if fmt == 'xlsx':
         return _xlsx_response(name, [(key.split('.')[-1], header, rows)])
     return _csv_response(name, header, rows)
-
-
-@require_auth(['admin'])
-@require_http_methods(['GET'])
-def admin_data_combo_export(request, key):
-    """One pre-joined combination as CSV or XLSX."""
-    from core import data_export
-    fmt = (request.GET.get('format') or 'csv').lower()
-    limit = _export_limit(request)
-    try:
-        header, rows = data_export.build_combo(key, limit=limit)
-    except ValueError as e:
-        return _error_response(e, 404)
-
-    name = f'{key}-{data_export.export_stamp()}'
-    if fmt == 'xlsx':
-        return _xlsx_response(name, [(key, header, rows)])
-    return _csv_response(name, header, rows)
-
-
-@require_auth(['admin'])
-@require_http_methods(['GET'])
-def admin_data_full_export(request):
-    """The whole database: a ZIP of one CSV per table, or a single workbook.
-
-    Built in memory rather than streamed — a ZIP central directory and an XLSX
-    package are both written last, so neither can be produced incrementally.
-    """
-    from core import data_export
-    fmt = (request.GET.get('format') or 'zip').lower()
-    limit = _export_limit(request)
-    # An explicit table list narrows the dump; otherwise take everything.
-    requested = [k for k in (request.GET.get('tables') or '').split(',') if k.strip()]
-    keys = requested or data_export.all_table_keys()
-    stamp = data_export.export_stamp()
-
-    if fmt == 'xlsx':
-        sheets = []
-        for key in keys:
-            try:
-                header, rows = data_export.build_table(key, limit=limit)
-            except Exception:
-                continue
-            sheets.append((key.split('.')[-1], header, rows))
-        return _xlsx_response(f'database-{stamp}', sheets)
-
-    payload = data_export.build_zip(keys, limit=limit)
-    response = HttpResponse(payload, content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="database-{stamp}.zip"'
-    return response

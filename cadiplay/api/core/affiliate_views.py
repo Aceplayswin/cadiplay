@@ -4,12 +4,11 @@ Thin adapters in the style of ``core/views.py``: read the request, call one
 service function, wrap the result. No business logic lives here.
 
 Decorator order matches the rest of the codebase — ``@csrf_exempt`` first, then
-the auth guard, then the method whitelist. Three different guards appear below
+the auth guard, then the method whitelist. Two different guards appear below
 and they are never mixed on one view:
 
 * ``@require_affiliate()``          — a partner's own portal session (JWT);
 * ``@require_auth(['admin'])``      — staff console;
-* ``@require_signed_affiliate``     — a partner's server, signing with X-Aff-*.
 """
 
 from __future__ import annotations
@@ -21,11 +20,15 @@ import logging
 from django.http import (HttpResponseRedirect, JsonResponse,
                          StreamingHttpResponse)
 from django.views.decorators.csrf import csrf_exempt
+
+from core.login_protection import login_challenges
 from django.views.decorators.http import require_http_methods
 
 from core import affiliate_admin_services as admin_svc
+from core import affiliate_manager_services as manager_svc
+from core import affiliate_plus as plus
 from core import affiliate_services as svc
-from core.affiliate_auth import require_affiliate, require_signed_affiliate
+from core.affiliate_auth import require_affiliate
 from core.geo import detect_geo_from_ip
 from core.middleware import require_auth
 
@@ -99,23 +102,27 @@ def program_overview(request):
 def apply(request):
     try:
         body = _json_body(request)
-        return JsonResponse(
-            svc.apply_as_affiliate(
-                full_name=body.get('fullName', ''),
-                email=body.get('email', ''),
-                password=body.get('password', ''),
-                phone=body.get('phone'),
-                company_name=body.get('companyName'),
-                traffic_source=body.get('trafficSource'),
-                expected_volume=body.get('expectedVolume'),
-                payment_preference=body.get('paymentPreference'),
-                notes=body.get('notes'),
-                parent_affiliate_code=body.get('parentAffiliateCode'),
-                override_rate=body.get('overrideRate'),
-                ip=svc.client_ip(request),
-            ),
-            status=201,
+        ip = svc.client_ip(request)
+        # The one code field holds either a partner's code or a manager's.
+        code = body.get('parentAffiliateCode')
+        manager = manager_svc.manager_from_code(code)
+        result = svc.apply_as_affiliate(
+            full_name=body.get('fullName', ''),
+            email=body.get('email', ''),
+            password=body.get('password', ''),
+            phone=body.get('phone'),
+            company_name=body.get('companyName'),
+            traffic_source=body.get('trafficSource'),
+            expected_volume=body.get('expectedVolume'),
+            payment_preference=body.get('paymentPreference'),
+            notes=body.get('notes'),
+            parent_affiliate_code=None if manager else code,
+            override_rate=body.get('overrideRate'),
+            ip=ip,
         )
+        if manager:
+            manager_svc.assign_from_invite(result['affiliateId'], manager, ip=ip)
+        return JsonResponse(result, status=201)
     except (KeyError, json.JSONDecodeError) as e:
         return _error_response(e)
     except ValueError as e:
@@ -129,11 +136,12 @@ def apply_status(request):
 
 @csrf_exempt
 @require_http_methods(['POST'])
+@login_challenges
 def login(request):
     try:
         body = _json_body(request)
         return JsonResponse(
-            svc.login(body['email'], body['password'], ip=svc.client_ip(request))
+            svc.login(body['email'], body['password'], ip=svc.client_ip(request), request=request)
         )
     except (KeyError, json.JSONDecodeError) as e:
         return _error_response(e)
@@ -321,7 +329,7 @@ def creatives(request):
 @require_affiliate()
 @require_http_methods(['GET'])
 def referrals(request):
-    return JsonResponse(svc.list_referrals(
+    return JsonResponse(plus.list_referrals(
         request.affiliate,
         status=request.GET.get('status'),
         q=request.GET.get('q'),
@@ -336,7 +344,7 @@ def referrals(request):
 @require_http_methods(['GET'])
 def referral_detail(request, referral_id):
     try:
-        return JsonResponse(svc.get_referral_detail(request.affiliate, referral_id))
+        return JsonResponse(plus.referral_detail(request.affiliate, referral_id))
     except ValueError as e:
         return _error_response(e, 404)
 
@@ -539,64 +547,14 @@ def two_factor_disable(request):
         return _error_response(e)
 
 
-@csrf_exempt
-@require_affiliate()
-@require_http_methods(['GET', 'POST'])
-def api_keys(request):
-    try:
-        if request.method == 'GET':
-            return JsonResponse(svc.list_api_keys(request.affiliate))
-        return JsonResponse(svc.create_api_key(request.affiliate), status=201)
-    except ValueError as e:
-        return _error_response(e)
 
 
-@csrf_exempt
-@require_affiliate()
-@require_http_methods(['POST'])
-def api_key_rotate(request, key_id):
-    try:
-        return JsonResponse(svc.rotate_api_key(request.affiliate, key_id))
-    except ValueError as e:
-        return _error_response(e)
 
 
-@csrf_exempt
-@require_affiliate()
-@require_http_methods(['POST'])
-def api_key_revoke(request, key_id):
-    try:
-        return JsonResponse(svc.revoke_api_key(request.affiliate, key_id))
-    except ValueError as e:
-        return _error_response(e)
 
 
-@csrf_exempt
-@require_affiliate()
-@require_http_methods(['GET', 'PUT'])
-def webhook_config(request):
-    try:
-        if request.method == 'GET':
-            return JsonResponse(svc.get_webhook_config(request.affiliate))
-        return JsonResponse(svc.set_webhook_config(
-            request.affiliate, _json_body(request).get('webhookUrl', '')
-        ))
-    except (json.JSONDecodeError, ValueError) as e:
-        return _error_response(e)
 
 
-@require_affiliate()
-@require_http_methods(['GET'])
-def api_logs(request):
-    return JsonResponse(svc.list_api_logs(
-        request.affiliate, _int_param(request, 'limit', 25),
-        _int_param(request, 'offset', 0),
-    ))
-
-
-# ---------------------------------------------------------------------------
-# Affiliate portal: notifications and support
-# ---------------------------------------------------------------------------
 
 @require_affiliate(allow_pending=True)
 @require_http_methods(['GET'])
@@ -636,61 +594,10 @@ def notifications_clear(request):
     return JsonResponse(svc.clear_notifications(request.affiliate))
 
 
-@csrf_exempt
-@require_affiliate(allow_pending=True)
-@require_http_methods(['GET', 'POST'])
-def tickets(request):
-    try:
-        if request.method == 'GET':
-            return JsonResponse(svc.list_tickets(
-                request.affiliate, status=request.GET.get('status'),
-                limit=_int_param(request, 'limit', 50),
-                offset=_int_param(request, 'offset', 0),
-            ))
-        body = _json_body(request)
-        return JsonResponse(
-            svc.create_ticket(
-                request.affiliate,
-                subject=body.get('subject', ''),
-                message=body.get('message', ''),
-                category=body.get('category', 'other'),
-                priority=body.get('priority', 'normal'),
-            ),
-            status=201,
-        )
-    except (json.JSONDecodeError, ValueError) as e:
-        return _error_response(e)
 
 
-@require_affiliate(allow_pending=True)
-@require_http_methods(['GET'])
-def ticket_detail(request, ticket_id):
-    try:
-        return JsonResponse(svc.get_ticket(request.affiliate, ticket_id))
-    except ValueError as e:
-        return _error_response(e, 404)
 
 
-@csrf_exempt
-@require_affiliate(allow_pending=True)
-@require_http_methods(['POST'])
-def ticket_message(request, ticket_id):
-    try:
-        return JsonResponse(
-            svc.add_ticket_message(request.affiliate, ticket_id,
-                                   _json_body(request).get('message', '')),
-            status=201,
-        )
-    except (json.JSONDecodeError, ValueError) as e:
-        return _error_response(e)
-
-
-# ---------------------------------------------------------------------------
-# Affiliate portal: onboarding
-#
-# These use allow_pending=True — they are exactly the endpoints an affiliate who
-# has not finished onboarding needs to reach.
-# ---------------------------------------------------------------------------
 
 @require_affiliate(allow_pending=True)
 @require_http_methods(['GET'])
@@ -813,14 +720,38 @@ def admin_application_request_info(request, affiliate_id):
 @require_auth(['admin'])
 @require_http_methods(['GET'])
 def admin_affiliates(request):
-    return JsonResponse(admin_svc.list_affiliates(
+    """With ``from``/``to`` (YYYY-MM-DD) each row's figures cover only that
+    range; without them, everything to date.
+
+    ``view=options`` returns only id, code, name, email and status for
+    pickers, without the per-player money figures or the summary.
+    """
+    if request.GET.get('view') == 'options':
+        return JsonResponse(admin_svc.list_affiliate_options(
+            status=request.GET.get('status'),
+            tier=request.GET.get('tier'),
+            commission_type=request.GET.get('commissionType'),
+            q=request.GET.get('q'),
+            limit=_optional_limit(request),
+            offset=_int_param(request, 'offset', 0),
+        ))
+    try:
+        start, end = manager_svc._requested_range(
+            request.GET.get('from'), request.GET.get('to'))
+    except ValueError as e:
+        return _error_response(e)
+    result = admin_svc.list_affiliates(
         status=request.GET.get('status'),
         tier=request.GET.get('tier'),
         commission_type=request.GET.get('commissionType'),
         q=request.GET.get('q'),
         limit=_optional_limit(request),
         offset=_int_param(request, 'offset', 0),
-    ))
+    )
+    if start:
+        manager_svc._use_range_figures(result['records'], start, end)
+    result['range'] = {'from': start.isoformat(), 'to': end.isoformat()} if start else None
+    return JsonResponse(result)
 
 
 @csrf_exempt
@@ -841,6 +772,20 @@ def admin_affiliate_detail(request, affiliate_id):
         return _error_response(e, 404 if request.method == 'GET' else 400)
 
 
+@require_auth(['admin'])
+@require_http_methods(['GET'])
+def admin_affiliate_performance(request, affiliate_id):
+    try:
+        return JsonResponse(admin_svc.affiliate_performance(
+            affiliate_id,
+            date_from=request.GET.get('from'),
+            date_to=request.GET.get('to'),
+            days=_int_param(request, 'days', 30),
+        ))
+    except ValueError as e:
+        return _error_response(e, 404)
+
+
 @csrf_exempt
 @require_auth(['admin'])
 @require_http_methods(['POST'])
@@ -848,6 +793,18 @@ def admin_affiliate_status(request, affiliate_id):
     try:
         return JsonResponse(admin_svc.set_affiliate_status(
             affiliate_id, request.auth.sub, _json_body(request).get('status', '')
+        ))
+    except (json.JSONDecodeError, ValueError) as e:
+        return _error_response(e)
+
+
+@csrf_exempt
+@require_auth(['admin'])
+@require_http_methods(['POST'])
+def admin_affiliate_password(request, affiliate_id):
+    try:
+        return JsonResponse(admin_svc.reset_password(
+            affiliate_id, request.auth.sub, _json_body(request).get('password', '')
         ))
     except (json.JSONDecodeError, ValueError) as e:
         return _error_response(e)
@@ -867,16 +824,6 @@ def admin_affiliate_kyc_review(request, affiliate_id, doc_id):
         return _error_response(e)
 
 
-@csrf_exempt
-@require_auth(['admin'])
-@require_http_methods(['POST'])
-def admin_affiliate_key_revoke(request, affiliate_id, key_id):
-    try:
-        return JsonResponse(admin_svc.revoke_affiliate_key(
-            affiliate_id, key_id, request.auth.sub
-        ))
-    except ValueError as e:
-        return _error_response(e)
 
 
 @require_auth(['admin'])
@@ -1032,75 +979,3 @@ def admin_commission_runs(request):
     return JsonResponse(admin_svc.list_commission_runs(
         _int_param(request, 'limit', 25), _int_param(request, 'offset', 0)
     ))
-
-
-# ---------------------------------------------------------------------------
-# Signed partner API (X-Aff-*)
-#
-# Separate views with their own decorator. The X-Aff-* parser is never shared
-# with the X-SA-* Super Admin path, so an affiliate key cannot be presented on a
-# Super Admin route or the reverse — enforced structurally rather than by a flag.
-# ---------------------------------------------------------------------------
-
-@csrf_exempt
-@require_signed_affiliate
-@require_http_methods(['POST'])
-def webhook_postback(request):
-    """A partner's server reporting an event to us.
-
-    Currently accepts offline conversions: a click their own system recorded
-    that should count toward attribution.
-    """
-    try:
-        body = _json_body(request)
-    except json.JSONDecodeError as e:
-        return _error_response(e)
-
-    event = body.get('event', 'click')
-    if event == 'click':
-        result = svc.resolve_ref(
-            body.get('ref') or request.affiliate.code,
-            body.get('sub'),
-            ip=svc.client_ip(request),
-            user_agent=request.META.get('HTTP_USER_AGENT', ''),
-            referrer=body.get('referrer'),
-        )
-        return JsonResponse({'accepted': True, 'event': event,
-                             'click_id': result.get('click_id')}, status=201)
-
-    logger.info('affiliate %s posted unsupported event %s',
-                request.affiliate.id, event)
-    return JsonResponse({'accepted': False, 'error': f'Unsupported event: {event}'},
-                        status=400)
-
-
-@require_signed_affiliate
-@require_http_methods(['GET'])
-def data_pull(request, resource):
-    """Programmatic read access, mirroring the Super Admin resource-pull shape."""
-    affiliate = request.affiliate
-    if resource == 'summary':
-        return JsonResponse(svc.get_dashboard(
-            affiliate, request.GET.get('from'), request.GET.get('to')
-        ))
-    if resource == 'referrals':
-        return JsonResponse(svc.list_referrals(
-            affiliate, limit=_int_param(request, 'limit', 100),
-            offset=_int_param(request, 'offset', 0),
-        ))
-    if resource == 'commission':
-        return JsonResponse(svc.list_earnings(
-            affiliate, limit=_int_param(request, 'limit', 100),
-            offset=_int_param(request, 'offset', 0),
-        ))
-    if resource == 'payouts':
-        return JsonResponse(svc.get_payouts(
-            affiliate, limit=_int_param(request, 'limit', 100),
-            offset=_int_param(request, 'offset', 0),
-        ))
-    if resource == 'links':
-        return JsonResponse(svc.list_links(
-            affiliate, limit=_int_param(request, 'limit', 100),
-            offset=_int_param(request, 'offset', 0),
-        ))
-    return _error_response(ValueError(f'Unknown resource: {resource}'), 404)

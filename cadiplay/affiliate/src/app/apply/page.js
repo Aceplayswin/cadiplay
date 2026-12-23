@@ -3,8 +3,9 @@
 import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { AlertCircle, DollarSign, ArrowLeft, CheckCircle2, Eye, EyeOff, Send, ShieldCheck, ArrowRight, Users } from 'lucide-react';
+import { AlertCircle, DollarSign, ArrowLeft, CheckCircle2, Eye, EyeOff, Send, ShieldCheck, ArrowRight } from 'lucide-react';
 import { fetchProgram, submitApplication } from '../../services/affiliateApi';
+import { API_URL } from '../../services/tenant';
 import { useBranding } from '../../hooks/useBranding';
 
 // Blank slate for the form — kept outside the component so we're not
@@ -53,8 +54,46 @@ function ApplyForm() {
   // URLs with exactly these parameters and then never read them here, so every
   // invite silently produced an unlinked, direct application.
   const searchParams = useSearchParams();
-  const parentCode = searchParams.get('parent_affiliate_code');
+  const parentCode = searchParams.get('parent_affiliate_code') || searchParams.get('ref');
   const overrideRate = searchParams.get('override_rate');
+
+  // The code field: a share link fills it in, or the applicant types one they were
+  // given. A partner's code or a manager's, and the API tells them apart. Checked
+  // against the API as it changes, including the value a link filled in.
+  const [sponsorInput, setSponsorInput] = useState(parentCode || '');
+  const [sponsor, setSponsor] = useState(null);
+  useEffect(() => {
+    const code = sponsorInput.trim();
+    if (!code) {
+      setSponsor(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      fetch(`${API_URL}/api/v1/affiliate/sponsor?code=${encodeURIComponent(code)}`)
+        .then((res) => res.json())
+        .then((data) => setSponsor(data))
+        .catch(() => setSponsor({ valid: false }));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [sponsorInput]);
+
+  // Older manager links carry a signed id rather than a code. The API swaps it for
+  // the manager's code, which fills the field like any other link.
+  const managerLink = searchParams.get('manager');
+  useEffect(() => {
+    if (!managerLink || parentCode) return;
+    fetch(`${API_URL}/api/v1/affiliate/sponsor?code=${encodeURIComponent(managerLink)}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.valid) setSponsorInput((current) => current || data.code);
+      })
+      .catch(() => {});
+  }, [managerLink, parentCode]);
+
+  const sponsorCode = sponsorInput.trim();
+  // The proposed rate belongs to the partner whose link it came with.
+  const linkRate = overrideRate && parentCode
+    && sponsorCode.toLowerCase() === parentCode.trim().toLowerCase() ? overrideRate : '';
 
   const updateField = (field, value) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
@@ -118,10 +157,9 @@ function ApplyForm() {
         expectedVolume: formData.expectedVolume,
         paymentPreference: formData.paymentPreference,
         notes: formData.notes.trim() || undefined,
-        // Carried through from the invite link, so the recruiting partner is
-        // actually credited as the parent.
-        parentAffiliateCode: parentCode || undefined,
-        overrideRate: overrideRate || undefined,
+        // An unknown code is treated as a direct application by the API.
+        parentAffiliateCode: sponsorCode || undefined,
+        overrideRate: linkRate || undefined,
       });
       setResult(response);
       setSubmitted(true);
@@ -204,6 +242,12 @@ function ApplyForm() {
                   Return to Home
                 </Link>
                 <Link
+                  href={`/apply/status?email=${encodeURIComponent(formData.email.trim())}`}
+                  className="px-6 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 shadow-sm transition-all"
+                >
+                  Check Application Status
+                </Link>
+                <Link
                   href="/login"
                   className="px-6 py-2.5 rounded-xl text-sm font-semibold text-black bg-gradient-to-r from-brand-400 to-brand-500 hover:scale-[1.02] shadow-md transition-all"
                 >
@@ -239,18 +283,6 @@ function ApplyForm() {
               you're on */}
 
 
-          {parentCode && (
-            <div className="mb-5 flex items-start gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 px-4 py-3 text-sm text-slate-700">
-              <Users className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" />
-              <span>
-                You were invited by partner{' '}
-                <span className="font-semibold text-slate-900">{parentCode}</span>
-                {overrideRate ? ` at a ${overrideRate}% network rate` : ''}. Your
-                application will be linked to them.
-              </span>
-            </div>
-          )}
-
           {error && (
             <div className="mb-5 flex items-start gap-2 rounded-xl border border-danger-400/40 bg-danger-500/10 px-4 py-3 text-sm text-danger-600">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -266,6 +298,25 @@ function ApplyForm() {
                 onNext={goNext}
                 showPassword={showPassword}
                 setShowPassword={setShowPassword}
+                sponsorField={(
+                  <div>
+                    <label className={labelClasses}>Sponsor / partner referral code (optional)</label>
+                    <input
+                      type="text"
+                      value={sponsorInput}
+                      onChange={(e) => setSponsorInput(e.target.value)}
+                      placeholder="e.g. DLR-ABC123"
+                      className={`${inputClasses} font-mono uppercase`}
+                    />
+                    {sponsor && (
+                      <p className={`mt-1.5 text-xs ${sponsor.valid ? 'text-emerald-600' : 'text-danger-600'}`}>
+                        {sponsor.valid
+                          ? `Sponsor verified: ${sponsor.name}. Your application will be linked to them${linkRate ? ` at a ${linkRate}% network rate` : ''}.`
+                          : 'That code does not match an active partner. You can leave it blank.'}
+                      </p>
+                    )}
+                  </div>
+                )}
               />
             )}
 
@@ -365,7 +416,7 @@ const labelClasses = 'block text-xs font-semibold text-slate-500 uppercase track
 // Step 1 — just name + email, the bare minimum to create an account
 
 
-function StepAccountDetails({ formData, updateField, onNext, showPassword, setShowPassword }) {
+function StepAccountDetails({ formData, updateField, onNext, showPassword, setShowPassword, sponsorField }) {
   return (
     <div className="space-y-6 animate-fade-up">
       <div>
@@ -456,6 +507,8 @@ function StepAccountDetails({ formData, updateField, onNext, showPassword, setSh
           />
         </div>
       </div>
+
+      {sponsorField}
 
       <button
         type="button"

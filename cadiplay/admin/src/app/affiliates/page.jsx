@@ -1,38 +1,84 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Users, Eye, Trash2, PlayCircle } from 'lucide-react';
+import { Users, Trash2, PlayCircle, KeyRound } from 'lucide-react';
 import {
   AdminShell,
   DataTable,
-  StatusBadge,
   Button,
+  Modal,
+  Field,
+  Input,
+  Select,
   ErrorState,
   confirmDialog,
   toast,
-  fmtDate,
-  money,
+  inr,
   useAdminData,
 } from '@/components/admin/AdminShell';
 import { adminApi } from '@/services/adminApi';
-
-const TIER_COLORS = {
-  Bronze:   'border-orange-500/30 bg-orange-500/15 text-orange-400',
-  Silver:   'border-slate-400/30 bg-slate-400/15 text-slate-300',
-  Gold:     'border-amber-500/30 bg-amber-500/15 text-amber-400',
-  Platinum: 'border-violet-500/30 bg-violet-500/15 text-violet-400',
-};
+import { AFFILIATE_COLUMNS } from './_components/affiliateColumns';
+import { useDateRange } from './managers/_components/dateRange';
+import { StatusChips } from '@/components/admin/DetailUI';
 
 export default function AffiliateListPage() {
   const router = useRouter();
+  // Each row's figures cover this range. "All time" by default.
+  const dates = useDateRange({ allowAllTime: true });
   const { data, loading, error, reload, setData } = useAdminData(
-    '/api/v1/admin/affiliates',
-    [],
+    `/api/v1/admin/affiliates${dates.query ? `?${dates.query}` : ''}`,
+    [dates.query],
   );
   const [running, setRunning] = useState(false);
+  const [passwordRow, setPasswordRow] = useState(null);
+  const [password, setPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
 
   const items = data?.records ?? [];
+
+  // Toolbar filters (client-side) replacing the old column filter drawer:
+  // status chips with counts + Tier and Plan selects.
+  const [status, setStatus] = useState('all');
+  const [tier, setTier] = useState('');
+  const [plan, setPlan] = useState('');
+  const narrowed = useMemo(
+    () => items.filter((r) => (!tier || r.tier_label === tier) && (!plan || r.commission_type === plan)),
+    [items, tier, plan],
+  );
+  const shown = useMemo(
+    () => (status === 'all' ? narrowed : narrowed.filter((r) => r.status === status)),
+    [narrowed, status],
+  );
+  const chipItems = [
+    { key: 'all', label: 'All', count: narrowed.length },
+    { key: 'approved', label: 'Approved', dot: 'bg-emerald-400', count: narrowed.filter((r) => r.status === 'approved').length },
+    { key: 'suspended', label: 'Suspended', dot: 'bg-rose-400', count: narrowed.filter((r) => r.status === 'suspended').length },
+  ];
+
+  const openPassword = (row) => {
+    setPassword('');
+    setPasswordRow(row);
+  };
+
+  const submitPassword = async (e) => {
+    e.preventDefault();
+    if (!passwordRow) return;
+    setPasswordBusy(true);
+    try {
+      await adminApi(`/api/v1/admin/affiliates/${passwordRow.id}/password`, {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+      });
+      toast.success('Password updated');
+      setPasswordRow(null);
+      setPassword('');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
 
   const toggleStatus = async (row) => {
     const isSuspending = row.status === 'approved';
@@ -106,7 +152,7 @@ export default function AffiliateListPage() {
       });
       toast.success(
         `${result.entries_written} entries written, ${result.entries_skipped} skipped, `
-        + `${money(result.total_amount)} total`,
+        + `${inr(result.total_amount)} total`,
       );
       reload();
     } catch (e) {
@@ -116,109 +162,16 @@ export default function AffiliateListPage() {
     }
   };
 
-  const formatCommission = (r) => {
-    if (r.commission_type === 'revenue_share') return `${r.commission_rate}% Rev Share`;
-    if (r.commission_type === 'cpa') return `${money(r.cpa_amount)} CPA`;
-    return `${r.commission_rate}% + ${money(r.cpa_amount)} Hybrid`;
-  };
-
   const columns = [
-    {
-      key: 'name',
-      label: 'Affiliate',
-      render: (r) => (
-        <div>
-          <p className="font-medium text-white">{r.name}</p>
-          <p className="text-xs text-slate-500">{r.company || 'Individual'}</p>
-        </div>
-      ),
-    },
-    {
-      key: 'status',
-      label: 'Status',
-      render: (r) => <StatusBadge status={r.status} />,
-      filter: 'select',
-      filterOptions: [
-        { value: 'approved', label: 'Approved' },
-        { value: 'suspended', label: 'Suspended' },
-      ],
-    },
-    {
-      key: 'tier_label',
-      label: 'Tier',
-      render: (r) => (
-        <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${TIER_COLORS[r.tier_label] || TIER_COLORS.Bronze}`}>
-          {r.tier_label}
-        </span>
-      ),
-      filter: 'select',
-      filterOptions: [
-        { value: 'Bronze', label: 'Bronze' },
-        { value: 'Silver', label: 'Silver' },
-        { value: 'Gold', label: 'Gold' },
-        { value: 'Platinum', label: 'Platinum' },
-      ],
-    },
-    {
-      key: 'commission_type',
-      label: 'Plan',
-      render: (r) => <span className="text-slate-300">{formatCommission(r)}</span>,
-      filter: 'select',
-      filterOptions: [
-        { value: 'revenue_share', label: 'Revenue Share' },
-        { value: 'cpa', label: 'CPA' },
-        { value: 'hybrid', label: 'Hybrid' },
-      ],
-    },
-    {
-      key: 'signups',
-      label: 'Signups',
-      render: (r) => (
-        <div>
-          <p className="font-semibold text-white">{r.signups ?? r.total_players ?? 0}</p>
-          <p className="text-xs text-slate-500">{r.clicks ?? 0} clicks</p>
-        </div>
-      ),
-    },
-    {
-      key: 'ftds',
-      label: 'FTDs',
-      render: (r) => <span className="font-semibold text-white">{r.ftds ?? 0}</span>,
-    },
-    {
-      key: 'conversion_rate',
-      label: 'Conv.',
-      render: (r) => (
-        <span className="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-xs font-bold text-emerald-400">
-          {(r.conversion_rate ?? 0).toFixed(1)}%
-        </span>
-      ),
-    },
-    {
-      key: 'total_earnings',
-      label: 'Commission',
-      render: (r) => (
-        <div>
-          <p className="font-semibold text-emerald-400">{money(r.total_earnings)}</p>
-          {r.pending_earnings > 0 && (
-            <p className="text-xs text-slate-500">{money(r.pending_earnings)} pending</p>
-          )}
-        </div>
-      ),
-    },
-    {
-      key: 'joined_at',
-      label: 'Joined',
-      render: (r) => fmtDate(r.joined_at),
-      filter: 'date',
-    },
+    // Column `filter`s dropped: filtering lives in the toolbar now.
+    ...AFFILIATE_COLUMNS.map(({ filter: _filter, filterOptions: _opts, ...col }) => col),
     {
       key: 'actions',
       label: '',
       render: (r) => (
         <div className="flex justify-end gap-1.5">
-          <Button variant="secondary" size="sm" icon={Eye} onClick={() => router.push(`/affiliates/${r.id}`)}>
-            View
+          <Button variant="ghost" size="sm" icon={KeyRound} onClick={() => openPassword(r)} title="Change password">
+            Password
           </Button>
           <Button variant="ghost" size="sm" onClick={() => toggleStatus(r)}>
             {r.status === 'approved' ? 'Suspend' : 'Reactivate'}
@@ -228,6 +181,49 @@ export default function AffiliateListPage() {
       ),
     },
   ];
+
+  // Phone layout: one card per affiliate, built from the table's own column
+  // renders so both views always show the same figures.
+  const byKey = Object.fromEntries(columns.map((c) => [c.key, c]));
+  const cell = (key, row) => byKey[key]?.render?.(row) ?? row[key] ?? '—';
+  const CARD_FIGURES = [
+    'clicks', 'signups', 'ftds', 'conversion_rate', 'total_deposits',
+    'total_withdrawals', 'total_bonus', 'total_stake', 'total_win_loss',
+  ].filter((k) => byKey[k]);
+  const mobileCard = (r) => (
+    <>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 text-sm">{cell('name', r)}</div>
+        <div className="shrink-0">{cell('status', r)}</div>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+        {byKey.tier_label && cell('tier_label', r)}
+        {byKey.commission_type && cell('commission_type', r)}
+        {byKey.joined_at && <span className="ml-auto text-[11px] text-slate-500">Joined {cell('joined_at', r)}</span>}
+      </div>
+
+      {/* Headline: what the affiliate has earned */}
+      {byKey.total_earnings && (
+        <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-2">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Commission</span>
+          <div className="text-right text-sm">{cell('total_earnings', r)}</div>
+        </div>
+      )}
+
+      <dl className="mt-2 grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-slate-800 bg-slate-800">
+        {CARD_FIGURES.map((k) => (
+          <div key={k} className="min-w-0 bg-slate-950 px-2 py-1.5">
+            <dt className="truncate text-[9px] uppercase tracking-wider text-slate-500">{byKey[k].label}</dt>
+            <dd className="truncate text-xs font-semibold tabular-nums text-slate-200">{cell(k, r)}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="mt-3 [&>div]:grid [&>div]:grid-cols-[1fr_1fr_auto] [&>div]:gap-1.5 [&_button]:justify-center">
+        {cell('actions', r)}
+      </div>
+    </>
+  );
 
   if (error) {
     return (
@@ -240,16 +236,44 @@ export default function AffiliateListPage() {
   return (
     <AdminShell
       title="Affiliates"
-      subtitle={`${data?.summary?.active ?? 0} active · ${money(data?.summary?.total_earnings ?? 0)} lifetime commission`}
+      subtitle={`${data?.summary?.active ?? 0} active · ${inr(data?.summary?.total_earnings ?? 0)} lifetime commission`}
       actions={
         <Button icon={PlayCircle} busy={running} onClick={runCommissions}>
           Run commissions now
         </Button>
       }
     >
+      {dates.range.from && (
+        <p className="mb-2 text-xs text-slate-400">
+          Pending commission is a running balance, so it is not shown for a date range
+        </p>
+      )}
       <DataTable
+        stickyHeader
+        toolbar={
+          <>
+            <StatusChips items={chipItems} value={status} onChange={setStatus} />
+            <div className="grid grid-cols-2 gap-2 sm:flex">
+              <Select aria-label="Tier" value={tier} onChange={(e) => setTier(e.target.value)} className="sm:w-40 sm:flex-none">
+                <option value="">All tiers</option>
+                {['Bronze', 'Silver', 'Gold', 'Platinum'].map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </Select>
+              <Select aria-label="Plan" value={plan} onChange={(e) => setPlan(e.target.value)} className="sm:w-40 sm:flex-none">
+                <option value="">All plans</option>
+                <option value="revenue_share">Revenue Share</option>
+                <option value="cpa">CPA</option>
+                <option value="hybrid">Hybrid</option>
+              </Select>
+            </div>
+            {dates.bar}
+          </>
+        }
         columns={columns}
-        rows={items}
+        onRowClick={(r) => router.push(`/affiliates/${r.id}`)}
+        rows={shown}
+        mobileCard={mobileCard}
         loading={loading}
         searchable
         searchKeys={['name', 'company', 'email']}
@@ -260,6 +284,41 @@ export default function AffiliateListPage() {
         emptyMessage="No affiliates yet"
         emptyHint="Approved applications will appear here."
       />
+
+      <Modal
+        open={!!passwordRow}
+        onClose={() => { setPasswordRow(null); setPassword(''); }}
+        title="Change password"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => { setPasswordRow(null); setPassword(''); }}>
+              Cancel
+            </Button>
+            <Button form="affiliate-list-password-form" type="submit" busy={passwordBusy}>
+              Save password
+            </Button>
+          </>
+        }
+      >
+        <form id="affiliate-list-password-form" onSubmit={submitPassword} className="space-y-4">
+          <p className="text-sm text-slate-400">
+            Set a new password for{' '}
+            <span className="font-semibold text-white">{passwordRow?.name}</span>.
+            They will use it the next time they sign in to the affiliate portal.
+          </p>
+          <Field label="New password">
+            <Input
+              type="text"
+              required
+              minLength={8}
+              autoFocus
+              placeholder="At least 8 characters"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+        </form>
+      </Modal>
     </AdminShell>
   );
 }

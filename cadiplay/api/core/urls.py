@@ -1,6 +1,6 @@
 from django.urls import path
 
-from core import backoffice_views as bo, views
+from core import backoffice_views as bo, data_edit_views, db_backup_views, demo_views, views
 
 urlpatterns = [
     # Auth
@@ -23,6 +23,9 @@ urlpatterns = [
     path('wallet/deposit/proof', views.wallet_deposit_proof),
     path('wallet/deposit/<int:tx_id>/confirm', views.wallet_deposit_confirm),
     path('wallet/withdraw', views.wallet_withdraw),
+    # Saved bank accounts the withdraw page offers (core.bank_accounts)
+    path('wallet/bank-accounts', views.wallet_bank_accounts),
+    path('wallet/bank-accounts/<int:account_id>', views.wallet_bank_account_detail),
     path('wallet/transactions', views.wallet_transactions),
     # Bonuses / promotions (player-facing)
     path('promotions', views.promotions_list),
@@ -110,24 +113,50 @@ urlpatterns = [
     path('admin/faqs/<int:faq_id>', views.admin_faqs_update),
     path('admin/settings', views.admin_settings),
     path('admin/settings/<str:setting_key>', views.admin_settings_update),
-    path('admin/ai-calls', views.admin_ai_calls),
     # Bet history (all players) + per-session round drill-down
     path('admin/bet-history', views.admin_bet_history),
     path('admin/bet-history/<str:session_uid>/rounds', views.admin_bet_history_rounds),
+    path('admin/bet-history/rounds/<int:round_id>/result', views.admin_bet_history_round_result),
     path('admin/bet-history/settle-stale', views.admin_settle_stale_rounds),
+    # Demo environment: the separate demo database behind the console's Demo
+    # section. Player data there is read through the ordinary admin endpoints
+    # with X-Data-Env: demo; these manage the database itself.
+    path('admin/demo/status', demo_views.demo_status),
+    path('admin/demo/setup', demo_views.demo_setup),
+    path('admin/demo/sync', demo_views.demo_sync),
+    path('admin/demo/cleanup', demo_views.demo_cleanup),
+    path('admin/demo/reset', demo_views.demo_reset),
+    # Database backups (System > Backups): data-only snapshots of live, the
+    # 6-hourly schedule and retention, download, upload and restore. core/db_backups.py
+    path('admin/backups', db_backup_views.backups_overview),
+    path('admin/backups/create', db_backup_views.backups_create),
+    path('admin/backups/settings', db_backup_views.backups_settings),
+    path('admin/backups/upload', db_backup_views.backups_upload),
+    path('admin/backups/<str:backup_id>/check', db_backup_views.backups_check),
+    path('admin/backups/<str:backup_id>/restore', db_backup_views.backups_restore),
+    path('admin/backups/<str:backup_id>/delete', db_backup_views.backups_delete),
+    path('admin/backups/<str:backup_id>/download', db_backup_views.backups_download),
     # Manage admin (staff accounts) — super-admin only for writes
+    path('admin/access/me', views.admin_access_me),
+    # Console notifications: polled while the panel is open, nothing is pushed.
+    path('admin/notifications/feed', views.admin_notifications_feed),
     path('admin/staff', views.admin_staff),
     path('admin/staff/create', views.admin_staff_create),
     path('admin/staff/<int:staff_id>', views.admin_staff_update),
     # Report export (CSV)
     path('admin/reports', views.admin_reports),
     path('admin/reports/<str:kind>/export', views.admin_report_export),
-    # Whole-database export: table catalogue, per-table / per-combination
-    # downloads (CSV or XLSX) and the full dump (ZIP of CSVs, or one workbook).
+    path('admin/reports/<str:kind>/preview', views.admin_report_preview),
+    # Raw table export: table catalogue and per-table downloads (CSV or XLSX).
+    # Each /preview returns one page of the same rows as JSON for the viewer.
     path('admin/data/catalog', views.admin_data_catalog),
     path('admin/data/table/<str:key>/export', views.admin_data_table_export),
-    path('admin/data/combo/<str:key>/export', views.admin_data_combo_export),
-    path('admin/data/full-export', views.admin_data_full_export),
+    path('admin/data/table/<str:key>/preview', views.admin_data_table_preview),
+    # System > Database editor: raw rows + column metadata, what still points
+    # at a row, and saving edits, new rows and deletes together.
+    path('admin/data/table/<str:key>/grid', data_edit_views.table_grid),
+    path('admin/data/table/<str:key>/references', data_edit_views.table_references),
+    path('admin/data/table/<str:key>/save', data_edit_views.table_save),
     # Mobile app (APK) distribution
     path('admin/app-download', views.admin_app_download),
     path('admin/app-download/update', views.admin_app_download_update),
@@ -160,13 +189,7 @@ urlpatterns = [
     path('admin/bo/frontend-rules', bo.frontend_rules),
     path('admin/bo/frontend-rules/create', bo.frontend_rules_create),
     path('admin/bo/frontend-rules/<int:rule_id>', bo.frontend_rules_update),
-    path('admin/bo/queues/<str:queue_type>', bo.queue),
-    path('admin/bo/queues/items/<int:item_id>', bo.queue_resolve),
     # Mailing
-    path('admin/bo/templates', bo.templates),
-    path('admin/bo/templates/create', bo.templates_create),
-    path('admin/bo/templates/<int:template_id>', bo.templates_detail),
-    path('admin/bo/configuration/<str:scope>', bo.configuration),
     # Games / Sort by Web
     path('admin/bo/game-order', bo.game_order),
     path('admin/bo/game-order/save', bo.game_order_save),

@@ -1,4 +1,4 @@
-# Cadiplay Agent Panel — Developer Documentation
+# Dollara Agent Panel — Developer Documentation
 
 **Stack:** Next.js 14 (App Router) · JavaScript · Tailwind CSS · Lucide React · SweetAlert2
 **Port:** `3004`
@@ -7,27 +7,27 @@
 
 ## What this is
 
-The **downline-facing console** for the Cadiplay platform: an agent signs in, sees the
+The **downline-facing console** for the Dollara platform: an agent signs in, sees the
 book its subtree is carrying, opens accounts below itself, moves credit up and down that
 tree, and settles P&L.
 
 It is a separate Next.js app — its own `package.json`, port and auth — for the same
-reason `cadiplay/affiliate` is: agents are a distinct trust boundary. There are now four
+reason `dollara/affiliate` is: agents are a distinct trust boundary. There are now four
 portals:
 
 | Portal | Path | Port | Who uses it |
 |---|---|---|---|
-| Player web | `cadiplay/web` | 3000 | Players |
-| Staff admin | `cadiplay/admin` | 3002 | Internal staff |
-| Affiliate | `cadiplay/affiliate` | 3003 | External marketing partners |
-| **Agent** | `cadiplay/agent` | **3004** | Downline operators |
+| Player web | `dollara/web` | 3000 | Players |
+| Staff admin | `dollara/admin` | 3002 | Internal staff |
+| Affiliate | `dollara/affiliate` | 3003 | External marketing partners |
+| **Agent** | `dollara/agent` | **3004** | Downline operators |
 
 ---
 
 ## Running locally
 
 ```bash
-cd cadiplay/agent
+cd dollara/agent
 npm install
 npm run dev          # http://localhost:3004
 ```
@@ -63,30 +63,24 @@ queue.
 |---|---|
 | `/login` | Username + password. No 2FA — agents are internal to the tree, unlike affiliates. |
 | `/applications` | Review queue: approve (setting level, partnership, commission and opening credit), request more information, or reject. |
-| `/dashboard` | Period picker, per-player casino/sports breakdown, headline tiles, seven ranked tables. |
-| `/sport-analysis` | The **live** book by sport → event → market. Not date-filtered: an unsettled bet from last week is still risk today. |
+| `/dashboard` | Period picker, per-player casino/sports breakdown, headline tiles and ranked player/cashier tables. |
 | `/clients` | The agent accounts **directly** below this one. Create, credit, lock betting. |
 | `/players` | Every player in the subtree. Search, create, credit, block. |
-| `/reports/pl-market` | P&L grouped by event + market, split MEMBER / AGENT / UPLINE. |
-| `/reports/pl-agent` | The same numbers grouped by attributed agent, each row split on **that** agent's partnership. |
-| `/reports/bet-list` | Every individual stake. |
 | `/reports/transfer-statement` | Credit in and out of this agent's own balance. |
 | `/reports/settlement` | Settlements recorded against downline accounts. |
 | `/reports/transactions` | Deposits and withdrawals across the subtree. |
-| `/reports/event-pl` | P&L rolled up to the fixture. |
 | `/reports/real-revenue` | Cash in, cash out, and what the book kept — per downline agent. |
 | `/profile` | Account, position, change password. |
 
-Every report screen shares one frame (`_components/ReportShell.js`) and one of two table
-components: `PlTable` for the three grouped MEMBER/AGENT/UPLINE reports, `SimpleTable`
-for the five flat ones.
+Every report screen shares one frame (`_components/ReportShell.js`) and the
+`SimpleTable` component.
 
 ---
 
 ## Folder structure
 
 ```
-cadiplay/agent/
+dollara/agent/
 ├── tailwind.config.js         # the dark console palette (shell/panel/ink/up/down)
 └── src/
     ├── app/
@@ -98,8 +92,8 @@ cadiplay/agent/
     │       ├── layout.js      # auth guard + top nav + collapse strip + footer
     │       ├── _components/   # TopNav, Card, StatTile, PlTable, SimpleTable,
     │       │                  # ReportShell, CreditModal, CreateAccountModal, …
-    │       ├── dashboard/  sport-analysis/  clients/  players/  profile/
-    │       └── reports/<eight screens>
+    │       ├── dashboard/  clients/  players/  profile/
+    │       └── reports/<three screens>
     ├── components/ui/         # DataState, Pagination
     ├── context/AgentContext.js
     ├── hooks/useAgentData.js
@@ -113,23 +107,23 @@ cadiplay/agent/
 
 | Piece | File |
 |---|---|
-| Models | `cadiplay/api/core/agent_models.py` |
-| JWT guard | `cadiplay/api/core/agent_auth.py` (`require_agent`) |
-| Business logic | `cadiplay/api/core/agent_services.py` |
-| HTTP layer | `cadiplay/api/core/agent_views.py` |
-| Routes | `cadiplay/api/core/agent_urls.py` → mounted at `/api/v1/agent/…` |
-| Schema | `cadiplay/api/database/init.sql` + `database/migrations/003_agent_panel.sql`, `004_agent_applications.sql` |
+| Models | `dollara/api/core/agent_models.py` |
+| JWT guard | `dollara/api/core/agent_auth.py` (`require_agent`) |
+| Business logic | `dollara/api/core/agent_services.py` |
+| HTTP layer | `dollara/api/core/agent_views.py` |
+| Routes | `dollara/api/core/agent_urls.py` → mounted at `/api/v1/agent/…` |
+| Schema | `dollara/api/database/init.sql` |
 | Programme defaults | `platform_settings` row `agent_program` (partnership, commission, review time) |
 
 Three rules run through the service layer and are worth knowing before changing it:
 
 1. **Scope.** Every read is `downline_ids()` / `downline_player_ids()` first. No query
-   touches `sport_bets` or `users` without one of them.
-2. **Sign.** `sport_bets` money columns are stored HOUSE-positive. Exactly one function
-   flips the sign for display — `_split_pl` — and every report goes through it.
+   touches `game_rounds` or `users` without one of them.
+2. **Sign.** All player P/L is derived from `game_rounds`: a player's result is
+   `win_amount - bet_amount`.
 3. **Casino vs sports.** Casino is `game_rounds` on a non-sports game; sports is
-   `sport_bets` plus `game_rounds` on a sports-category game. `_casino_totals` and
-   `_sports_totals` own that split.
+   `game_rounds` on a sports-category game. `_casino_totals` and `_sports_totals`
+   own that split.
 4. **An application is an agent row**, in `pending` status, with no `tree_path`. That
    missing path is what keeps it out of every report — approval is the only thing that
    sets one. A pending row does carry `parent_id`, but purely to route it to the right
@@ -141,10 +135,6 @@ Three rules run through the service layer and are worth knowing before changing 
 
 ### Applying the schema
 
-```bash
-mysql -u root <tenant_db> < cadiplay/api/database/migrations/003_agent_panel.sql
-mysql -u root <tenant_db> < cadiplay/api/database/migrations/004_agent_applications.sql
-```
-
-Safe to re-run — every ALTER is guarded and every CREATE is `IF NOT EXISTS`. `deploy.sh`
-replays every file in `database/migrations/` on each deploy for exactly that reason.
+Apply agent model changes through Django from the `api/` directory with
+`python manage.py migrate core`. The baseline SQL dump is for empty databases.
+See the [database guide](../Readme.md#database) for installation and upgrades.

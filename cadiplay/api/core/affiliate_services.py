@@ -34,18 +34,17 @@ from django.db import IntegrityError
 from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 
+from core import file_log_store
 from core.affiliate_auth import (new_totp_secret, totp_uri, verify_totp)
-from core.affiliate_models import (Affiliate, AffiliateApiKey, AffiliateApiLog,
-                                   AffiliateAuditLog, AffiliateClick,
+from core.affiliate_models import (Affiliate, AffiliateAuditLog, AffiliateClick,
                                    AffiliateCommissionLedger, AffiliateCreative,
                                    AffiliateFraudFlag, AffiliateKycDocument,
                                    AffiliateLink, AffiliateLoginChallenge,
                                    AffiliatePayout, AffiliatePayoutMethod,
-                                   AffiliateReferral, AffiliateSupportTicket,
-                                   AffiliateTicketMessage, Notification)
+                                   AffiliateReferral, Notification)
 from core.auth_jwt import sign_token
-from core.models import GameRound, PlatformSetting, User, UserSetting
-from core.money import BACKEND_CURRENCY, present_currency, store_currency
+from core.login_protection import verify_password
+from core.models import GameRound, PlatformSetting, Transaction, User, UserSetting
 from core.services import _check_password, hash_password
 from tenants.state import get_current_tenant_id, tenant_atomic
 
@@ -56,7 +55,7 @@ CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 SETTINGS_KEY = 'affiliate_program'
 
 # Fallbacks used only when the platform_settings row is missing entirely (a DB
-# that predates the migration). Amounts are USD (shown as USDT in the UI).
+# that predates the migration). Amounts are INR.
 DEFAULT_PROGRAM_SETTINGS = {
     'default_commission_type': 'revenue_share',
     'default_commission_rate': 30,
@@ -64,19 +63,58 @@ DEFAULT_PROGRAM_SETTINGS = {
     'default_override_rate': 5,
     'default_hybrid_cpa_days': 30,
     'cpa_min_deposit': 500,
+    # A referred player earns commission once their deposits add up to at least
+    # this much within their first this-many deposits, inside this many days of
+    # signup. Per-affiliate 0 inherits these.
+    'default_min_deposit': 4000,
+    'default_min_redeposits': 5,
+    'default_qualification_period_days': 15,
     'cookie_window_days': 30,
     'attribution_model': 'last_click',
     'min_payout_threshold': 5000,
     'payout_cycle': 'monthly',
     'auto_approve_days': 7,
     'max_override_depth': 3,
+    # Legacy GGR basis only. The standard NGR always deducts bonus money.
     'deduct_bonus_from_ngr': True,
+    # No longer read: commission is worked out over each whole settlement
+    # period, so a losing day always nets against the rest of its period.
     'negative_ngr_carry_forward': True,
+    # NGR = GGR - Bonuses - Provider fees - Payment costs (core.affiliate_ngr).
+    # Percentages; 0 deducts nothing. provider_fee_rates maps a game provider
+    # id to its own rate; a provider not listed pays the default.
+    'provider_fee_default_rate': 0,
+    'provider_fee_rates': {},
+    'payment_cost_deposit_rate': 0,
+    'payment_cost_withdrawal_rate': 0,
     'fraud_max_referrals_per_ip': 5,
     'fraud_block_disposable_emails': True,
     'fraud_flag_self_referral': True,
     'click_retention_days': 180,
-    'currency': 'USD',
+    'currency': 'INR',
+    # --- Portal extensions (core/affiliate_plus.py). Every key below is read
+    # --- with a safe fallback, and none of them changes money unless an admin
+    # --- switches it on. The portal never shows round-by-round play, so there
+    # --- is no setting for it.
+    'portal_live_estimate_enabled': True,
+    # May affiliates download their transaction report? The default for every
+    # affiliate; an affiliate's own setting (affiliate_extras) overrides it.
+    'portal_transactions_export_enabled': False,
+    # Lets a parent see the players their sub-affiliates referred. Off by
+    # default: those players never chose the parent.
+    'portal_show_sub_affiliate_players': False,
+    'portal_refresh_seconds': 30,
+    # Performance tiers. A rate or CPA of 0 leaves the affiliate's own value
+    # alone. Nothing moves until tier_auto_enabled is switched on.
+    'tier_ladder': [
+        {'name': 'Bronze', 'min_ftds': 0, 'revshare': 0, 'cpa': 0},
+        {'name': 'Silver', 'min_ftds': 11, 'revshare': 0, 'cpa': 0},
+        {'name': 'Gold', 'min_ftds': 31, 'revshare': 0, 'cpa': 0},
+        {'name': 'Platinum', 'min_ftds': 81, 'revshare': 0, 'cpa': 0},
+    ],
+    'tier_window_days': 30,
+    'tier_auto_enabled': False,
+    'tier_ladder_public': False,
 }
 
 DISPOSABLE_EMAIL_DOMAINS = {
@@ -116,19 +154,19 @@ def get_program_settings() -> dict:
                 value = {}
         if isinstance(value, dict):
             merged.update(value)
-    merged['currency'] = store_currency(merged.get('currency'))
     return merged
 
 
 def save_program_settings(values: dict) -> dict:
     """Merge ``values`` over the stored settings. Unknown keys are dropped so a
     stray field from an older client cannot poison the config."""
+    from core.affiliate_ngr import clean_fee_settings
+
+    values = {**values, **clean_fee_settings(values)}
     current = get_program_settings()
     for key in DEFAULT_PROGRAM_SETTINGS:
         if key in values and values[key] is not None:
-            current[key] = (
-                store_currency(values[key]) if key == 'currency' else values[key]
-            )
+            current[key] = values[key]
     PlatformSetting.objects.update_or_create(
         setting_key=SETTINGS_KEY, defaults={'setting_value': current}
     )
@@ -143,15 +181,15 @@ def money(value) -> Decimal:
 def f(value) -> float:
     """Serialize a Decimal for JSON.
 
-    The house convention. Loses precision past 2^53, which USD amounts at this
+    The house convention. Loses precision past 2^53, which INR amounts at this
     scale will not reach.
     """
     return float(value or 0)
 
 
-def usd(value) -> str:
-    """Server-formatted money, for labels the client shows verbatim as USDT."""
-    return f'USDT {Decimal(str(value or 0)):,.2f}'.replace('.00', '')
+def inr(value) -> str:
+    """Server-formatted money, for labels the client shows verbatim."""
+    return f'₹{Decimal(str(value or 0)):,.2f}'.replace('.00', '')
 
 
 def _rate_or_default(affiliate_value, default_value) -> Decimal:
@@ -185,6 +223,211 @@ def payout_threshold_for(affiliate: Affiliate, settings: dict | None = None) -> 
     settings = settings or get_program_settings()
     return _rate_or_default(affiliate.payout_threshold,
                             settings['min_payout_threshold'])
+
+
+def _count_or_default(affiliate_value, default_value) -> int:
+    """Same inherit-on-zero rule as rates, for whole-number terms."""
+    try:
+        value = int(affiliate_value or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value > 0:
+        return value
+    try:
+        return max(int(default_value or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def min_deposit_for(affiliate: Affiliate, settings: dict | None = None) -> Decimal:
+    settings = settings or get_program_settings()
+    return _rate_or_default(affiliate.min_deposit, settings['default_min_deposit'])
+
+
+def min_redeposits_for(affiliate: Affiliate, settings: dict | None = None) -> int:
+    """The deposit limit: the minimum amount must be reached by this deposit.
+
+    The column keeps its original name, but it is a ceiling, not a floor. A
+    player qualifies on any deposit up to and including this one; 0 (after
+    inheriting) means there is no limit.
+    """
+    settings = settings or get_program_settings()
+    return _count_or_default(affiliate.min_redeposits, settings['default_min_redeposits'])
+
+
+def qualification_period_for(affiliate: Affiliate, settings: dict | None = None) -> int:
+    settings = settings or get_program_settings()
+    return _count_or_default(
+        affiliate.qualification_period_days,
+        settings['default_qualification_period_days'],
+    )
+
+
+def qualification_required(affiliate: Affiliate, settings: dict | None = None) -> bool:
+    """True when this affiliate withholds commission until a player qualifies."""
+    return (min_deposit_for(affiliate, settings) > ZERO
+            or min_redeposits_for(affiliate, settings) > 0)
+
+
+def qualification_deadline(referral, affiliate: Affiliate,
+                           settings: dict | None = None):
+    """When the player's qualification window closes, or None if there is none."""
+    period = qualification_period_for(affiliate, settings)
+    if period <= 0:
+        return None
+    start = referral.attributed_at or referral.created_at
+    return start + timedelta(days=period) if start else None
+
+
+def player_meets_qualification(referral, affiliate: Affiliate,
+                               settings: dict | None = None, *, as_of) -> bool:
+    """Whether `as_of` is a moment the player's deposits satisfy the rules.
+
+    The running deposit total must reach the minimum amount by the player's
+    Nth deposit at the latest, N being the deposit limit (0 = no limit). When a
+    qualification period is set, `as_of` must also fall inside that many days
+    of signup. A player who uses up the limit, or runs out of window, without
+    reaching the amount never qualifies.
+    """
+    minimum = min_deposit_for(affiliate, settings)
+    limit = min_redeposits_for(affiliate, settings)
+    if minimum <= ZERO and limit <= 0:
+        return True
+    count = int(referral.deposit_count or 0)
+    if count < 1:
+        return False
+    if limit > 0 and count > limit:
+        return False
+    if money(referral.lifetime_deposits) < minimum:
+        return False
+    if qualification_period_for(affiliate, settings) <= 0:
+        return True
+    deadline = qualification_deadline(referral, affiliate, settings)
+    if not deadline or not as_of:
+        return False
+    return as_of <= deadline
+
+
+def _write_qualified_at(referral, as_of, dry_run: bool) -> bool:
+    """Set ``qualified_at`` once. True only if this call is the one that set it."""
+    if dry_run:
+        referral.qualified_at = as_of
+        return True
+    updated = AffiliateReferral.objects.filter(
+        id=referral.id, qualified_at__isnull=True,
+    ).update(qualified_at=as_of)
+    if updated:
+        referral.qualified_at = as_of
+        return True
+    referral.refresh_from_db(fields=['qualified_at'])
+    return False
+
+
+def stamp_qualification(referral, affiliate: Affiliate, settings: dict | None = None,
+                        *, as_of, dry_run: bool = False) -> bool:
+    """Stamp ``qualified_at`` the first time the deposit rules are met.
+
+    Returns True only when this call is the one that qualifies the player.
+    A later deposit, inside or outside the window, does not move the stamp.
+    """
+    if not qualification_required(affiliate, settings):
+        return False
+    if referral.qualified_at:
+        return False
+    if not player_meets_qualification(referral, affiliate, settings, as_of=as_of):
+        return False
+    return _write_qualified_at(referral, as_of, dry_run)
+
+
+def first_qualifying_deposit_at(deposits, minimum, limit: int, deadline):
+    """When a run of confirmed deposits first met the rules, or None.
+
+    ``deposits`` is ``(amount, confirmed_at)`` pairs in the order they were
+    confirmed. The running total must reach ``minimum`` by deposit number
+    ``limit`` (0 = no limit) and no later than ``deadline`` (None = no window).
+    """
+    total = ZERO
+    for number, (amount, confirmed_at) in enumerate(deposits, start=1):
+        if limit > 0 and number > limit:
+            return None
+        if deadline and confirmed_at > deadline:
+            return None
+        total += money(amount)
+        if total >= minimum:
+            return confirmed_at
+    return None
+
+
+def _confirmed_deposits(user_ids) -> dict:
+    """Each player's confirmed deposits as ``(amount, confirmed_at)``, oldest first.
+
+    ``updated_at`` stands in for the confirmation time: confirming a deposit
+    flips it to completed, which is what stamps it. Agent credit transfers are
+    left out because :func:`record_deposit` never counts them either.
+    """
+    out = {}
+    user_ids = list(user_ids)
+    for i in range(0, len(user_ids), 500):
+        rows = (
+            Transaction.objects.filter(
+                user_id__in=user_ids[i:i + 500],
+                type=Transaction.TxType.DEPOSIT,
+                status=Transaction.Status.COMPLETED,
+            )
+            .exclude(payment_method='agent_transfer')
+            .order_by('user_id', 'updated_at', 'id')
+            .values_list('user_id', 'amount', 'updated_at')
+        )
+        for user_id, amount, confirmed_at in rows:
+            out.setdefault(user_id, []).append((amount, confirmed_at))
+    return out
+
+
+def ensure_referrals_qualified(referrals, affiliate: Affiliate,
+                               settings: dict | None = None, *,
+                               dry_run: bool = False) -> None:
+    """Stamp ``qualified_at`` for players whose deposit history meets the rules.
+
+    :func:`record_deposit` stamps a player on the deposit that qualifies them,
+    using the terms in force at that moment. This catches the players it could
+    not, typically because the terms changed afterwards. Each one's confirmed
+    deposits are replayed in order and the first deposit that met the rules is
+    the stamp, so later deposits (past the limit or the window) never hide an
+    earlier qualification.
+    """
+    settings = settings or get_program_settings()
+    if not qualification_required(affiliate, settings):
+        return
+    minimum = min_deposit_for(affiliate, settings)
+    limit = min_redeposits_for(affiliate, settings)
+
+    candidates = []
+    for referral in referrals:
+        if referral.qualified_at or not referral.first_deposit_at:
+            continue
+        # Deposits only ever add up, so a lifetime total under the minimum
+        # rules a player out without reading their history.
+        if money(referral.lifetime_deposits) < minimum:
+            continue
+        deadline = qualification_deadline(referral, affiliate, settings)
+        if qualification_period_for(affiliate, settings) > 0 and not deadline:
+            continue
+        if deadline and referral.first_deposit_at > deadline:
+            continue
+        candidates.append((referral, deadline))
+    if not candidates:
+        return
+
+    history = _confirmed_deposits({r.user_id for r, _ in candidates})
+    for referral, deadline in candidates:
+        # Only deposits confirmed once the player was attributed counted
+        # towards their totals, so only those count here.
+        start = referral.attributed_at or referral.created_at
+        deposits = [(amount, at) for amount, at in history.get(referral.user_id, [])
+                    if not start or at >= start]
+        moment = first_qualifying_deposit_at(deposits, minimum, limit, deadline)
+        if moment:
+            _write_qualified_at(referral, moment, dry_run)
 
 
 def _iso(value):
@@ -240,11 +483,17 @@ def audit(affiliate_id, actor_type, action, *, actor_id=None, actor_label=None,
     """Write an audit row. Never raises — an audit failure must not undo the
     action that was being audited."""
     try:
-        AffiliateAuditLog.objects.create(
-            affiliate_id=affiliate_id, actor_type=actor_type, actor_id=actor_id,
-            actor_label=actor_label, action=action, target=target,
-            before_value=before, after_value=after, ip_address=ip,
-        )
+        file_log_store.append(file_log_store.AFFILIATE_AUDIT, {
+            'affiliate_id': affiliate_id,
+            'actor_type': actor_type,
+            'actor_id': actor_id,
+            'actor_label': actor_label,
+            'action': action,
+            'target': target,
+            'before_value': before,
+            'after_value': after,
+            'ip_address': ip,
+        })
     except Exception:
         logger.exception('affiliate audit write failed: %s', action)
 
@@ -294,11 +543,13 @@ def serialize_affiliate(affiliate: Affiliate, settings: dict | None = None) -> d
         'two_factor_enabled': affiliate.two_factor_enabled,
         'onboarding_complete': affiliate.onboarding_complete,
         'terms_accepted_at': _iso(affiliate.terms_accepted_at),
-        'currency': present_currency(affiliate.currency or settings['currency']),
+        'currency': affiliate.currency or settings['currency'],
         'timezone': affiliate.timezone,
         'notification_prefs': affiliate.notification_prefs or {},
         'payout_threshold': f(payout_threshold_for(affiliate, settings)),
-        'webhook_url': affiliate.webhook_url,
+        'min_deposit': f(min_deposit_for(affiliate, settings)),
+        'min_redeposits': min_redeposits_for(affiliate, settings),
+        'qualification_period_days': qualification_period_for(affiliate, settings),
         # Everything the client needs to build a link itself, so no frontend
         # ever hardcodes a host again.
         'tracking_base_url': f'{api_base_url()}/r/',
@@ -363,6 +614,7 @@ def serialize_referral(referral: AffiliateReferral, *, link_names=None) -> dict:
         'ftd_amount': f(referral.first_deposit_amount),
         'deposit_count': referral.deposit_count,
         'lifetime_deposits': f(referral.lifetime_deposits),
+        'qualified_at': _iso(referral.qualified_at),
         'lifetime_ngr': f(referral.lifetime_ngr),
         'lifetime_commission': f(referral.lifetime_commission),
         'status': referral.status,
@@ -378,6 +630,7 @@ _BASE_LABELS = {
     'ftd': 'First deposit',
     'network_commission': 'Network commission',
     'manual': 'Manual',
+    'net_deposit': 'Net deposit',
 }
 
 
@@ -392,10 +645,10 @@ def serialize_ledger_entry(entry: AffiliateCommissionLedger,
         # A label rather than the client re-deriving one: the server knows
         # whether the base is NGR or an FTD, and the currency.
         'base_label': f'{_BASE_LABELS.get(entry.base_kind, entry.base_kind)}: '
-                      f'{usd(entry.base_amount)}',
+                      f'{inr(entry.base_amount)}',
         'rate': f(entry.rate),
         'amount': f(entry.amount),
-        'currency': present_currency(entry.currency),
+        'currency': entry.currency,
         'status': entry.status,
         'period_start': entry.period_start.isoformat() if entry.period_start else None,
         'period_end': entry.period_end.isoformat() if entry.period_end else None,
@@ -412,7 +665,7 @@ def serialize_payout(payout: AffiliatePayout, entry_count: int = 0) -> dict:
     return {
         'id': payout.id,
         'amount': f(payout.amount),
-        'currency': present_currency(payout.currency),
+        'currency': payout.currency,
         'status': payout.status,
         'method_id': payout.method_id,
         'method_label': payout.method_label,
@@ -451,18 +704,6 @@ def serialize_notification(row: Notification) -> dict:
     }
 
 
-def serialize_api_key(key: AffiliateApiKey) -> dict:
-    return {
-        'id': key.id,
-        'key_id': key.key_id,
-        'fingerprint': key.fingerprint,
-        'status': key.status,
-        'public_pem': key.public_pem,
-        'grace_until': _iso(key.grace_until),
-        'last_used_at': _iso(key.last_used_at),
-        'created_at': _iso(key.created_at),
-        'revoked_at': _iso(key.revoked_at),
-    }
 
 
 def serialize_creative(creative: AffiliateCreative) -> dict:
@@ -477,17 +718,6 @@ def serialize_creative(creative: AffiliateCreative) -> dict:
     }
 
 
-def serialize_ticket(ticket: AffiliateSupportTicket, message_count: int = 0) -> dict:
-    return {
-        'id': ticket.id,
-        'subject': ticket.subject,
-        'category': ticket.category,
-        'priority': ticket.priority,
-        'status': ticket.status,
-        'message_count': message_count,
-        'created_at': _iso(ticket.created_at),
-        'updated_at': _iso(ticket.updated_at),
-    }
 
 
 def serialize_kyc_document(doc: AffiliateKycDocument) -> dict:
@@ -526,7 +756,7 @@ def get_program_overview() -> dict:
         'cookie_window_days': settings['cookie_window_days'],
         'min_payout_threshold': f(settings['min_payout_threshold']),
         'payout_cycle': settings['payout_cycle'],
-        'currency': present_currency(settings['currency']),
+        'currency': settings['currency'],
     }
 
 
@@ -581,7 +811,7 @@ def apply_as_affiliate(*, full_name, email, password, phone=None, company_name=N
             payment_preference=payment_preference,
             application_notes=notes,
             applied_at=timezone.now(),
-            currency=BACKEND_CURRENCY,
+            currency=settings['currency'],
         )
     audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'application.submitted',
           actor_id=affiliate.id, actor_label=full_name, ip=ip,
@@ -660,12 +890,16 @@ def _login_payload(affiliate: Affiliate) -> dict:
     }
 
 
-def login(email: str, password: str, *, ip=None) -> dict:
-    """Step one of login. Returns either a session or a 2FA challenge."""
+def login(email: str, password: str, *, ip=None, request=None) -> dict:
+    """Step one of login. Returns either a session or a 2FA challenge.
+
+    The identifier is an email address or, failing that, the affiliate code.
+    """
     affiliate = Affiliate.objects.filter(email=_normalize_email(email)).first()
-    if not affiliate or not affiliate.password_hash:
-        raise ValueError('Invalid credentials')
-    if not _check_password(password, affiliate.password_hash):
+    identifier = (email or '').strip()
+    if not affiliate and identifier and '@' not in identifier:
+        affiliate = Affiliate.objects.filter(code__iexact=identifier).first()
+    if not verify_password('affiliate', email, affiliate, password, request):
         raise ValueError('Invalid credentials')
 
     # Status is checked only after the password, so a wrong password and a
@@ -718,8 +952,9 @@ def request_password_reset(email: str) -> dict:
         token = _issue_challenge(affiliate, 'reset', minutes=30)
         # Delivery goes through whatever channel the product uses for player
         # mail; until that is wired the token is logged for operator recovery.
-        logger.info('affiliate password reset requested affiliate=%s token=%s',
-                    affiliate.id, token)
+        logger.info('affiliate password reset requested affiliate=%s token=%s url=%s',
+                    affiliate.id, token,
+                    f'{affiliate_portal_url()}/login/reset?token={token}')
         audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE,
               'auth.password_reset.requested', actor_id=affiliate.id)
     return {'sent': True}
@@ -900,6 +1135,16 @@ def attribute_signup(user_id: int, ref: str | None, sub: str | None = None,
     if not ref:
         return False
 
+    # Staff set this player's affiliate by hand (possibly to none). A tracking
+    # link must not overrule that, e.g. a ?ref= still stored in the browser
+    # re-attributing a player on their next deposit after a removal.
+    from core.affiliate_assignment import assignment_locked
+
+    if assignment_locked(user_id):
+        logger.info('attribution: user %s has a staff-set affiliate; ref=%s ignored',
+                    user_id, ref)
+        return False
+
     affiliate = Affiliate.objects.filter(
         code__iexact=ref.strip(), status=Affiliate.Status.APPROVED, is_active=True
     ).first()
@@ -964,6 +1209,8 @@ def attribute_signup(user_id: int, ref: str | None, sub: str | None = None,
     return True
 
 
+
+
 def _click_in_window(click, affiliate_id, window_days: int):
     """A click counts only for its own affiliate and inside the cookie window."""
     if not click or click.affiliate_id != affiliate_id:
@@ -1023,6 +1270,10 @@ def record_deposit(user_id: int, amount, transaction_id=None) -> bool:
     CPA / hybrid bounty is written as a *pending* ledger row here, using the
     same rules as the nightly run. The run then skips this referral. Money
     still waits for approval — paying inline would skip that review.
+
+    When the affiliate requires a minimum deposit, deposit limit, and
+    qualification window, the bounty is written on the deposit that meets
+    those rules rather than on the first deposit.
     """
     referral = AffiliateReferral.objects.filter(user_id=user_id).first()
     if not referral:
@@ -1047,10 +1298,26 @@ def record_deposit(user_id: int, amount, transaction_id=None) -> bool:
             )
         AffiliateReferral.objects.filter(id=referral.id).update(**updates)
 
+    referral.refresh_from_db()
+    affiliate = Affiliate.objects.filter(id=referral.affiliate_id).first()
+    settings = get_program_settings()
+    just_qualified = False
+    if affiliate:
+        just_qualified = stamp_qualification(
+            referral, affiliate, settings, as_of=now,
+        )
+
     if is_ftd:
         notify(referral.affiliate_id, 'ftd', 'First deposit',
-               f'A referred player made their first deposit of {usd(amount)}.',
+               f'A referred player made their first deposit of {inr(amount)}.',
                {'referral_id': referral.id})
+
+    # With qualification terms set, the bounty waits until this deposit is the
+    # one that meets them. Without those terms, it still fires on the first
+    # deposit exactly as before.
+    gated = bool(affiliate and qualification_required(affiliate, settings))
+    should_award = just_qualified if gated else is_ftd
+    if should_award:
         try:
             from core import affiliate_commission
 
@@ -1078,7 +1345,7 @@ def _parse_date(value, fallback=None):
 def _range_bounds(date_from=None, date_to=None, default_days: int = 30):
     """Resolve a requested range into concrete dates, defaulting to the last N
     days. The portal's date picker now reaches every query through this."""
-    today = timezone.now().date()
+    today = timezone.localdate()
     end = _parse_date(date_to, today)
     start = _parse_date(date_from, end - timedelta(days=default_days - 1))
     if start > end:
@@ -1126,14 +1393,22 @@ def _descendant_ids(affiliate_id: int, max_depth: int = 5) -> list[int]:
     return out
 
 
+def signed_up_between(begin, finish) -> Q:
+    """Referrals whose player registered on the site in [begin, finish).
+
+    The portal's meaning of a signup. For a tracking-link signup it is also
+    when the player became the affiliate's; a player staff assign later
+    signed up before that, and is not a new signup on the day of assignment.
+    """
+    return Q(user__created_at__gte=begin, user__created_at__lt=finish)
+
+
 def _stats_for(affiliate_id: int, begin, finish) -> dict:
     clicks = AffiliateClick.objects.filter(
         affiliate_id=affiliate_id, created_at__gte=begin, created_at__lt=finish
     ).count()
     referrals = AffiliateReferral.objects.filter(affiliate_id=affiliate_id)
-    signups = referrals.filter(
-        attributed_at__gte=begin, attributed_at__lt=finish
-    ).count()
+    signups = referrals.filter(signed_up_between(begin, finish)).count()
     ftds = referrals.filter(
         first_deposit_at__gte=begin, first_deposit_at__lt=finish
     ).count()
@@ -1228,6 +1503,18 @@ def get_dashboard_chart(affiliate: Affiliate, date_from=None, date_to=None,
             key = timezone.localtime(created).date().isoformat()
             if key in buckets:
                 buckets[key] += 1
+    elif metric in ('signups', 'ftds'):
+        begin, finish = _dt_range(start, end)
+        # A signup is the player's registration (see signed_up_between).
+        column = 'user__created_at' if metric == 'signups' else 'first_deposit_at'
+        rows = AffiliateReferral.objects.filter(
+            affiliate_id=affiliate.id,
+            **{f'{column}__gte': begin, f'{column}__lt': finish},
+        ).values_list(column, flat=True)
+        for moment in rows:
+            key = timezone.localtime(moment).date().isoformat()
+            if key in buckets:
+                buckets[key] += 1
     else:
         rows = AffiliateCommissionLedger.objects.filter(
             affiliate_id=affiliate.id, period_start__gte=start, period_start__lte=end
@@ -1254,27 +1541,42 @@ def get_dashboard_chart(affiliate: Affiliate, date_from=None, date_to=None,
 
 
 def get_activity(affiliate: Affiliate, limit: int = 12) -> dict:
-    """Recent events, merged from referrals, deposits and payouts.
+    """Recent events, merged from referrals, first deposits and payouts.
 
     Built from real rows rather than a feed table: there is no event log in this
-    product, and three small ordered queries beat introducing one.
+    product, and three small ordered queries beat introducing one. A player
+    appears by username only. A first deposit made before the player became
+    the affiliate's is not the affiliate's event, so it is left out.
     """
     events = []
-    referrals = AffiliateReferral.objects.filter(
+    referrals = list(AffiliateReferral.objects.filter(
         affiliate_id=affiliate.id
-    ).order_by('-attributed_at')[:limit]
+    ).order_by('-attributed_at')[:limit])
+    users = {
+        row['id']: row
+        for row in User.objects.filter(id__in=[r.user_id for r in referrals])
+        .values('id', 'username', 'created_at')
+    }
     for referral in referrals:
-        if referral.attributed_at:
+        user = users.get(referral.user_id) or {}
+        name = user.get('username') or f'Player #{referral.id}'
+        attributed = referral.attributed_at
+        registered = user.get('created_at')
+        if attributed:
+            # Registered on another day: staff gave the affiliate an existing player.
+            assigned = bool(registered) and (
+                timezone.localtime(registered).date() != timezone.localtime(attributed).date())
             events.append({
                 'type': 'signup',
-                'text': f'New player signed up (P-{referral.user_id:05d})',
-                'at': _iso(referral.attributed_at),
+                'text': f'{name} became your player' if assigned
+                        else f'New player signed up ({name})',
+                'at': _iso(attributed),
             })
-        if referral.first_deposit_at:
+        if referral.first_deposit_at and (not attributed
+                                          or referral.first_deposit_at >= attributed):
             events.append({
                 'type': 'deposit',
-                'text': f'P-{referral.user_id:05d} deposited '
-                        f'{usd(referral.first_deposit_amount)}',
+                'text': f'{name} made a first deposit',
                 'at': _iso(referral.first_deposit_at),
             })
     for payout in AffiliatePayout.objects.filter(
@@ -1282,7 +1584,7 @@ def get_activity(affiliate: Affiliate, limit: int = 12) -> dict:
     ).order_by('-created_at')[:limit]:
         events.append({
             'type': 'payout',
-            'text': f'Payout {usd(payout.amount)} — {payout.status}',
+            'text': f'Payout {inr(payout.amount)} — {payout.status}',
             'at': _iso(payout.processed_at or payout.requested_at or payout.created_at),
         })
 
@@ -1419,131 +1721,10 @@ def list_landing_pages() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Referrals
+# Referrals: the portal's list and detail are affiliate_plus.list_referrals and
+# referral_detail, which show an affiliate a player's username, signup date and
+# money totals, never their name, contact, wallet or adjustments.
 # ---------------------------------------------------------------------------
-
-def list_referrals(affiliate: Affiliate, *, status=None, q=None, date_from=None,
-                   date_to=None, limit=50, offset=0) -> dict:
-    qs = AffiliateReferral.objects.filter(affiliate_id=affiliate.id)
-    if status and status != 'all':
-        qs = qs.filter(status=status)
-    if date_from or date_to:
-        start, end = _range_bounds(date_from, date_to, default_days=3650)
-        begin, finish = _dt_range(start, end)
-        qs = qs.filter(attributed_at__gte=begin, attributed_at__lt=finish)
-    if q:
-        term = str(q).strip()
-        matched = User.objects.filter(
-            Q(username__icontains=term) | Q(full_name__icontains=term)
-        )
-        digits = ''.join(ch for ch in term if ch.isdigit())
-        if digits:
-            matched = matched | User.objects.filter(id=int(digits))
-        qs = qs.filter(user_id__in=matched.values('id'))
-
-    total = qs.count()
-    all_qs = AffiliateReferral.objects.filter(affiliate_id=affiliate.id)
-    counts = {
-        'all': all_qs.count(),
-        'active': all_qs.filter(status=AffiliateReferral.Status.ACTIVE).count(),
-        'dormant': all_qs.filter(status=AffiliateReferral.Status.DORMANT).count(),
-        'blocked': all_qs.filter(status=AffiliateReferral.Status.BLOCKED).count(),
-    }
-    ftd_count = all_qs.filter(first_deposit_at__isnull=False).count()
-    totals = all_qs.aggregate(
-        commission=Sum('lifetime_commission'), deposits=Sum('lifetime_deposits')
-    )
-
-    rows = list(qs.order_by('-attributed_at')[offset:offset + limit])
-    _attach_player_identity(rows)
-    link_names = dict(
-        AffiliateLink.objects.filter(affiliate_id=affiliate.id)
-        .values_list('id', 'name')
-    )
-
-    return {
-        'records': [serialize_referral(r, link_names=link_names) for r in rows],
-        'total': total,
-        'limit': limit,
-        'offset': offset,
-        'summary': {
-            'counts': counts,
-            'total_players': counts['all'],
-            'ftd_count': ftd_count,
-            'ftd_rate': round(ftd_count / counts['all'] * 100, 1) if counts['all'] else 0,
-            'total_commission': f(totals['commission'] or 0),
-            'total_deposits': f(totals['deposits'] or 0),
-        },
-    }
-
-
-def get_referral_detail(affiliate: Affiliate, referral_id: int) -> dict:
-    referral = AffiliateReferral.objects.filter(
-        id=referral_id, affiliate_id=affiliate.id
-    ).first()
-    if not referral:
-        raise ValueError('Referral not found')
-
-    _attach_player_identity([referral])
-    link_names = dict(
-        AffiliateLink.objects.filter(affiliate_id=affiliate.id).values_list('id', 'name')
-    )
-
-    # Six months of deposits. Labels come from the server because the client
-    # previously hardcoded month names, which were wrong for most of the year.
-    today = timezone.now().date().replace(day=1)
-    months = []
-    for offset in range(5, -1, -1):
-        year = today.year
-        month = today.month - offset
-        while month <= 0:
-            month += 12
-            year -= 1
-        months.append(date(year, month, 1))
-
-    labels, values = [], []
-    for month_start in months:
-        if month_start.month == 12:
-            month_end = date(month_start.year + 1, 1, 1)
-        else:
-            month_end = date(month_start.year, month_start.month + 1, 1)
-        begin, finish = _dt_range(month_start, month_end - timedelta(days=1))
-        total = AffiliateCommissionLedger.objects.filter(
-            affiliate_id=affiliate.id, referral_id=referral.id,
-            period_start__gte=begin.date(), period_start__lt=finish.date(),
-        ).aggregate(total=Sum('base_amount'))['total'] or 0
-        labels.append(month_start.strftime('%b'))
-        values.append(f(total))
-
-    entries = AffiliateCommissionLedger.objects.filter(
-        affiliate_id=affiliate.id, referral_id=referral.id
-    ).order_by('-period_start')[:20]
-
-    activity = []
-    if referral.attributed_at:
-        activity.append({'type': 'signup', 'text': 'Signed up through your link',
-                         'at': _iso(referral.attributed_at)})
-    if referral.first_deposit_at:
-        activity.append({
-            'type': 'deposit',
-            'text': f'First deposit of {usd(referral.first_deposit_amount)}',
-            'at': _iso(referral.first_deposit_at),
-        })
-    for entry in entries[:5]:
-        activity.append({
-            'type': 'commission',
-            'text': f'{entry.get_entry_type_display()} of {usd(entry.amount)}',
-            'at': _iso(entry.created_at),
-        })
-    activity.sort(key=lambda e: e['at'] or '', reverse=True)
-
-    return {
-        'referral': serialize_referral(referral, link_names=link_names),
-        'monthly_deposits': {'labels': labels, 'values': values},
-        'activity': activity,
-        'ledger': [serialize_ledger_entry(e) for e in entries],
-    }
-
 
 # ---------------------------------------------------------------------------
 # Sub-affiliate network
@@ -1739,7 +1920,7 @@ def _available_balance(affiliate_id: int) -> Decimal:
 
 
 def _next_payout_date(cycle: str) -> str:
-    today = timezone.now().date()
+    today = timezone.localdate()
     if cycle == 'weekly':
         return (today + timedelta(days=(7 - today.weekday()) % 7 or 7)).isoformat()
     if cycle == 'monthly':
@@ -1787,7 +1968,7 @@ def get_payouts(affiliate: Affiliate, *, status=None, limit=50, offset=0) -> dic
                 and methods.exists() and not has_open_request
             ),
             'has_open_request': has_open_request,
-            'currency': present_currency(affiliate.currency or settings['currency']),
+            'currency': affiliate.currency or settings['currency'],
         },
         'methods': [serialize_payout_method(m) for m in methods],
         'records': [serialize_payout(p, entry_counts.get(p.id, 0)) for p in payouts],
@@ -1838,29 +2019,67 @@ def request_payout(affiliate: Affiliate, *, amount=None, method_id=None) -> dict
             raise ValueError('You have no approved commission available to withdraw.')
         if available < threshold:
             raise ValueError(
-                f'Minimum payout is {usd(threshold)}. Your available balance is '
-                f'{usd(available)}.'
+                f'Minimum payout is {inr(threshold)}. Your available balance is '
+                f'{inr(available)}.'
             )
 
-        # A partial amount claims whole entries up to that value: splitting a
-        # ledger row would make the audit trail lie about what was paid.
-        requested = money(amount) if amount else available
+        try:
+            requested = money(amount) if amount not in (None, '') else available
+        except (ArithmeticError, TypeError, ValueError):
+            raise ValueError('Enter a valid payout amount.')
+        if not requested.is_finite() or requested <= ZERO:
+            raise ValueError('Enter a payout amount greater than zero.')
         if requested > available:
             raise ValueError('Requested amount exceeds your available balance.')
+        if requested < threshold:
+            raise ValueError(f'Minimum payout is {inr(threshold)}.')
 
+        # Claim the exact amount requested. When the final ledger entry is
+        # larger than the remainder, split it into a paid portion and an
+        # approved residual entry. The total commission and audit history stay
+        # unchanged, while the payout can never silently exceed the amount the
+        # affiliate confirmed.
         claimed, running = [], ZERO
-        for entry in entries:
+        for entry in (e for e in entries if e.amount > ZERO):
             if running >= requested:
                 break
+            needed = requested - running
+            if entry.amount > needed:
+                original_amount = entry.amount
+                remainder = original_amount - needed
+                entry.amount = needed
+                entry.notes = (
+                    f'Payout split from entry #{entry.id}; original amount '
+                    f'{original_amount}. {entry.notes or ""}'
+                )[:255]
+                entry.save(update_fields=['amount', 'notes', 'updated_at'])
+                AffiliateCommissionLedger.objects.create(
+                    affiliate_id=entry.affiliate_id,
+                    referral_id=entry.referral_id,
+                    source_affiliate_id=entry.source_affiliate_id,
+                    entry_type=entry.entry_type,
+                    base_kind=entry.base_kind,
+                    base_amount=entry.base_amount,
+                    rate=entry.rate,
+                    amount=remainder,
+                    currency=entry.currency,
+                    status=AffiliateCommissionLedger.Status.APPROVED,
+                    period_start=entry.period_start,
+                    period_end=entry.period_end,
+                    run_id=entry.run_id,
+                    dedupe_key=f'{entry.dedupe_key[:95]}:split:{uuid.uuid4().hex[:16]}',
+                    notes=f'Remainder split from entry #{entry.id}'[:255],
+                    approved_at=entry.approved_at or timezone.now(),
+                )
             claimed.append(entry.id)
             running += entry.amount
-        if running < threshold:
-            raise ValueError(f'Minimum payout is {usd(threshold)}.')
+        if running != requested:
+            raise ValueError('Could not allocate the requested payout amount.')
 
         payout = AffiliatePayout.objects.create(
             affiliate_id=affiliate.id,
-            amount=running,
-            currency=store_currency(affiliate.currency or settings['currency']),
+            amount=requested,
+            currency=affiliate.currency or settings['currency'],
             method_id=method.id,
             method_label=method.label or method.get_method_type_display(),
             method_details=method.masked_details,
@@ -1870,6 +2089,16 @@ def request_payout(affiliate: Affiliate, *, amount=None, method_id=None) -> dict
         AffiliateCommissionLedger.objects.filter(id__in=claimed).update(
             payout_id=payout.id
         )
+
+    # ``approved_commission`` is a display cache of unclaimed commission.
+    # Refresh it after reserving these entries so admin and affiliate summaries
+    # immediately agree with the payout screen's exact available balance.
+    try:
+        from core import affiliate_commission
+
+        affiliate_commission.refresh_commission_caches()
+    except Exception:
+        logger.exception('commission cache refresh failed after payout %s', payout.id)
 
     audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'payout.requested',
           actor_id=affiliate.id, target=f'payout:{payout.id}',
@@ -2013,8 +2242,7 @@ def get_reports(affiliate: Affiliate, *, breakdown='link', date_from=None,
         refs = {
             r['affiliate_id']: r
             for r in AffiliateReferral.objects.filter(
-                affiliate_id__in=child_ids, attributed_at__gte=begin,
-                attributed_at__lt=finish,
+                signed_up_between(begin, finish), affiliate_id__in=child_ids,
             ).values('affiliate_id').annotate(
                 signups=Count('id'),
                 ftds=Count('id', filter=Q(first_deposit_at__isnull=False)),
@@ -2040,7 +2268,7 @@ def get_reports(affiliate: Affiliate, *, breakdown='link', date_from=None,
 
     elif breakdown == 'country':
         referrals = AffiliateReferral.objects.filter(
-            affiliate_id=affiliate.id, attributed_at__gte=begin, attributed_at__lt=finish
+            signed_up_between(begin, finish), affiliate_id=affiliate.id,
         )
         countries = dict(
             User.objects.filter(id__in=referrals.values_list('user_id', flat=True))
@@ -2081,8 +2309,8 @@ def get_reports(affiliate: Affiliate, *, breakdown='link', date_from=None,
         refs = {
             r['link_id']: r
             for r in AffiliateReferral.objects.filter(
-                affiliate_id=affiliate.id, link_id__in=link_ids,
-                attributed_at__gte=begin, attributed_at__lt=finish,
+                signed_up_between(begin, finish), affiliate_id=affiliate.id,
+                link_id__in=link_ids,
             ).values('link_id').annotate(
                 signups=Count('id'),
                 ftds=Count('id', filter=Q(first_deposit_at__isnull=False)),
@@ -2244,168 +2472,20 @@ def disable_two_factor(affiliate: Affiliate, password: str, code: str) -> dict:
 # Partner API keys
 # ---------------------------------------------------------------------------
 
-def _new_keypair():
-    """Generate an RSA keypair. The private half is returned, never stored."""
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    private_pem = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode()
-    public_der = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    public_pem = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode()
-
-    digest = hashes.Hash(hashes.SHA256())
-    digest.update(public_der)
-    fingerprint = digest.finalize().hex()
-    return private_pem, public_pem, fingerprint
 
 
-def list_api_keys(affiliate: Affiliate) -> dict:
-    keys = AffiliateApiKey.objects.filter(
-        affiliate_id=affiliate.id
-    ).order_by('-created_at')
-    return {'records': [serialize_api_key(k) for k in keys], 'total': keys.count()}
 
 
-def create_api_key(affiliate: Affiliate) -> dict:
-    """Issue a keypair.
-
-    ``private_pem`` appears in this response and nowhere else, ever — it is not
-    written to the database and not logged. If the affiliate loses it they
-    rotate; there is no recovery path, by design.
-    """
-    if AffiliateApiKey.objects.filter(
-        affiliate_id=affiliate.id, status=AffiliateApiKey.Status.ACTIVE
-    ).count() >= 3:
-        raise ValueError('You already have the maximum of 3 active keys. '
-                         'Revoke one before creating another.')
-
-    private_pem, public_pem, fingerprint = _new_keypair()
-    key = AffiliateApiKey.objects.create(
-        affiliate_id=affiliate.id,
-        key_id=f'afk_{secrets.token_hex(16)}',
-        public_pem=public_pem,
-        fingerprint=fingerprint,
-        status=AffiliateApiKey.Status.ACTIVE,
-    )
-    audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'api_key.created',
-          actor_id=affiliate.id, target=f'key:{key.key_id}')
-    payload = serialize_api_key(key)
-    payload['private_pem'] = private_pem
-    payload['private_pem_notice'] = (
-        'This is the only time the private key is shown. Store it securely — '
-        'it cannot be recovered.'
-    )
-    return payload
 
 
-def rotate_api_key(affiliate: Affiliate, key_id: int, grace_hours: int = 24) -> dict:
-    """Issue a replacement and put the old key into a grace window.
-
-    The overlap is the point: revoking instantly would break every in-flight
-    request a partner's integration has already signed.
-    """
-    old = AffiliateApiKey.objects.filter(
-        id=key_id, affiliate_id=affiliate.id
-    ).exclude(status=AffiliateApiKey.Status.REVOKED).first()
-    if not old:
-        raise ValueError('Key not found')
-
-    private_pem, public_pem, fingerprint = _new_keypair()
-    with tenant_atomic():
-        old.status = AffiliateApiKey.Status.ROTATING
-        old.grace_until = timezone.now() + timedelta(hours=grace_hours)
-        old.save(update_fields=['status', 'grace_until'])
-        new_key = AffiliateApiKey.objects.create(
-            affiliate_id=affiliate.id,
-            key_id=f'afk_{secrets.token_hex(16)}',
-            public_pem=public_pem,
-            fingerprint=fingerprint,
-            status=AffiliateApiKey.Status.ACTIVE,
-        )
-    audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'api_key.rotated',
-          actor_id=affiliate.id, target=f'key:{new_key.key_id}',
-          before={'key_id': old.key_id}, after={'grace_until': _iso(old.grace_until)})
-    payload = serialize_api_key(new_key)
-    payload['private_pem'] = private_pem
-    payload['rotated_from'] = old.key_id
-    payload['grace_until'] = _iso(old.grace_until)
-    return payload
 
 
-def revoke_api_key(affiliate: Affiliate, key_id: int) -> dict:
-    key = AffiliateApiKey.objects.filter(id=key_id, affiliate_id=affiliate.id).first()
-    if not key:
-        raise ValueError('Key not found')
-    key.status = AffiliateApiKey.Status.REVOKED
-    key.revoked_at = timezone.now()
-    key.grace_until = None
-    key.save(update_fields=['status', 'revoked_at', 'grace_until'])
-    audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'api_key.revoked',
-          actor_id=affiliate.id, target=f'key:{key.key_id}')
-    return serialize_api_key(key)
 
 
-def get_webhook_config(affiliate: Affiliate) -> dict:
-    return {
-        'webhook_url': affiliate.webhook_url,
-        'postback_endpoint': f'{api_base_url()}/api/v1/affiliate/webhook/postback',
-        'data_endpoint': f'{api_base_url()}/api/v1/affiliate/data/<resource>',
-        'headers': ['X-Aff-Key-Id', 'X-Aff-Timestamp', 'X-Aff-Nonce', 'X-Aff-Signature'],
-        # Set once outbound delivery ships; until then the UI says so rather
-        # than implying events are already being pushed.
-        'outbound_enabled': False,
-    }
 
 
-def set_webhook_config(affiliate: Affiliate, webhook_url: str) -> dict:
-    url = (webhook_url or '').strip()
-    if url and not url.startswith('https://'):
-        raise ValueError('Webhook URL must use HTTPS.')
-    affiliate.webhook_url = url or None
-    affiliate.save(update_fields=['webhook_url', 'updated_at'])
-    audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'webhook.configured',
-          actor_id=affiliate.id, after={'webhook_url': url})
-    return get_webhook_config(affiliate)
 
 
-def list_api_logs(affiliate: Affiliate, limit: int = 25, offset: int = 0) -> dict:
-    qs = AffiliateApiLog.objects.filter(affiliate_id=affiliate.id).order_by('-created_at')
-    total = qs.count()
-    return {
-        'records': [
-            {
-                'id': row.id,
-                'key_id': row.key_id,
-                'direction': row.direction,
-                'endpoint': row.endpoint,
-                'method': row.method,
-                'status_code': row.status_code,
-                'signature_result': row.signature_result,
-                'note': row.note,
-                'created_at': _iso(row.created_at),
-            }
-            for row in qs[offset:offset + limit]
-        ],
-        'total': total,
-        'limit': limit,
-        'offset': offset,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Notifications and support
-# ---------------------------------------------------------------------------
 
 def list_notifications(affiliate: Affiliate, *, unread_only=False, limit=50,
                        offset=0) -> dict:
@@ -2449,107 +2529,12 @@ def clear_notifications(affiliate: Affiliate) -> dict:
     return {'deleted': deleted, 'unread': 0}
 
 
-def list_tickets(affiliate: Affiliate, *, status=None, limit=50, offset=0) -> dict:
-    qs = AffiliateSupportTicket.objects.filter(affiliate_id=affiliate.id)
-    if status and status != 'all':
-        qs = qs.filter(status=status)
-    qs = qs.order_by('-created_at')
-    total = qs.count()
-    tickets = list(qs[offset:offset + limit])
-    counts = dict(
-        AffiliateTicketMessage.objects.filter(
-            ticket_id__in=[t.id for t in tickets], is_internal=False
-        ).values('ticket_id').annotate(n=Count('id')).values_list('ticket_id', 'n')
-    ) if tickets else {}
-    return {
-        'records': [serialize_ticket(t, counts.get(t.id, 0)) for t in tickets],
-        'total': total,
-        'limit': limit,
-        'offset': offset,
-    }
 
 
-def create_ticket(affiliate: Affiliate, *, subject, message, category='other',
-                  priority='normal') -> dict:
-    subject = (subject or '').strip()
-    message = (message or '').strip()
-    if not subject:
-        raise ValueError('A subject is required')
-    if not message:
-        raise ValueError('Describe the issue so support can help')
-    if category not in dict(AffiliateSupportTicket.Category.choices):
-        category = AffiliateSupportTicket.Category.OTHER
-    if priority not in dict(AffiliateSupportTicket.Priority.choices):
-        priority = AffiliateSupportTicket.Priority.NORMAL
-
-    with tenant_atomic():
-        ticket = AffiliateSupportTicket.objects.create(
-            affiliate_id=affiliate.id, subject=subject,
-            category=category, priority=priority,
-        )
-        AffiliateTicketMessage.objects.create(
-            ticket_id=ticket.id,
-            sender_type=AffiliateTicketMessage.SenderType.AFFILIATE,
-            sender_id=affiliate.id,
-            message=message,
-        )
-    audit(affiliate.id, AffiliateAuditLog.ActorType.AFFILIATE, 'support.ticket_created',
-          actor_id=affiliate.id, target=f'ticket:{ticket.id}')
-    return serialize_ticket(ticket, 1)
 
 
-def get_ticket(affiliate: Affiliate, ticket_id: int) -> dict:
-    ticket = AffiliateSupportTicket.objects.filter(
-        id=ticket_id, affiliate_id=affiliate.id
-    ).first()
-    if not ticket:
-        raise ValueError('Ticket not found')
-    # Internal staff notes are filtered out here, not in the client.
-    messages = AffiliateTicketMessage.objects.filter(
-        ticket_id=ticket.id, is_internal=False
-    ).order_by('created_at')
-    return {
-        'ticket': serialize_ticket(ticket, messages.count()),
-        'messages': [
-            {
-                'id': m.id, 'sender_type': m.sender_type, 'message': m.message,
-                'created_at': _iso(m.created_at),
-            }
-            for m in messages
-        ],
-    }
 
 
-def add_ticket_message(affiliate: Affiliate, ticket_id: int, message: str) -> dict:
-    ticket = AffiliateSupportTicket.objects.filter(
-        id=ticket_id, affiliate_id=affiliate.id
-    ).first()
-    if not ticket:
-        raise ValueError('Ticket not found')
-    message = (message or '').strip()
-    if not message:
-        raise ValueError('Message cannot be empty')
-    if ticket.status == AffiliateSupportTicket.Status.CLOSED:
-        raise ValueError('This ticket is closed. Please open a new one.')
-
-    with tenant_atomic():
-        row = AffiliateTicketMessage.objects.create(
-            ticket_id=ticket.id,
-            sender_type=AffiliateTicketMessage.SenderType.AFFILIATE,
-            sender_id=affiliate.id,
-            message=message,
-        )
-        # A reply reopens a resolved ticket so it returns to the staff queue.
-        if ticket.status in (AffiliateSupportTicket.Status.RESOLVED,
-                             AffiliateSupportTicket.Status.PENDING_AFFILIATE):
-            ticket.status = AffiliateSupportTicket.Status.OPEN
-            ticket.save(update_fields=['status', 'updated_at'])
-    return {'id': row.id, 'created_at': _iso(row.created_at)}
-
-
-# ---------------------------------------------------------------------------
-# Onboarding
-# ---------------------------------------------------------------------------
 
 def get_onboarding(affiliate: Affiliate) -> dict:
     docs = AffiliateKycDocument.objects.filter(affiliate_id=affiliate.id)

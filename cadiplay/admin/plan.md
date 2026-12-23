@@ -15,7 +15,7 @@ create form in a modal over the list.
 > **Backoffice reports removed.** The Reports page's Backoffice tab, the 36
 > `/bo-reports/*` screens, the `/api/v1/admin/bo/reports/<slug>` endpoints and
 > their aggregations are gone. Everything else under `/admin/bo/…` (cashier,
-> mailing, risk, staff groups, bonuses) is unaffected.
+> risk, staff groups, bonuses) is unaffected.
 
 ---
 
@@ -39,19 +39,19 @@ runs; table count stable).
       `comment`, `redemption_type`, `redemption_amount`,
       `max_redeemable_value`, `payment_methods`, and the three Abuse
       thresholds
-- [x] 11 new tables: `staff_groups`,
-      `staff_group_permissions`, `mail_templates`, `mail_configurations`,
-      `payment_methods`, `payment_providers`, `payment_provider_methods`,
-      `payment_bin_rules`, `payment_frontend_rules`, `cashier_queue_items`,
+- [x] Backoffice tables: `staff_groups`,
+      `staff_group_permissions`,
+      `payment_methods`, `payment_providers`, `payment_bin_rules`,
+      `payment_frontend_rules`,
       `bonus_excluded_affiliates`, `bonus_translations`
 
 ## Backend
 
-- [x] `core/backoffice_models.py` — 15 models, all verified field-by-field
+- [x] `core/backoffice_models.py` — 12 models, all verified field-by-field
       against the live schema
 - [x] `core/backoffice_services.py` — users, plays, activity, risk, events,
       tasks, tickets
-- [x] `core/backoffice_reports.py` — cashier, mailing and staff-group
+- [x] `core/backoffice_reports.py` — cashier and staff-group
       services
 - [-] `core/backoffice_reports.py` — 33 report aggregations
 - [x] `core/backoffice_views.py` — endpoints under `/api/v1/admin/bo/…`,
@@ -62,18 +62,17 @@ runs; table count stable).
       creating admin; `list_users` reads the real columns rather than the old
       JSON-blob fallback
 
-## Frontend — 52 new routes
+## Frontend
 
 - [x] `components/admin/Backoffice.jsx` — `SearchPage`, `FilterPanel`,
       `ResultTable` (server-paged), shared column helpers
 - [-] `components/admin/Backoffice.jsx` — `BreakdownTable`, `EvolutionChart`,
       `TotalBanner`, `ExportButton`
-- [x] `components/admin/CrudPage.jsx`, `QueuePage.jsx`, `ConfigPage.jsx`
+- [x] `components/admin/CrudPage.jsx`
 - [x] Players: Search Plays, Players Online
 - [x] Risk: Blocked IP, Blocked Credit Cards
 - [x] Cashier: Payment Methods, Providers, BIN Rules, Front End Rules,
       Decline Queue, Upgrade Queue
-- [x] Mailing: Templates, Casino Configuration, Email/SMS Configuration
 - [x] Configurations: User Groups (module × action permission matrix)
 - [x] Bonus: Create Bonus (7-step wizard — General, Redemption, Coupon Sets,
       Abuse, Exclude Affiliates, Allowed Countries, Wagering Conditions),
@@ -130,8 +129,8 @@ migration's changes).
 Every reference page is built, but four depend on data this platform does not
 produce yet. Each says so on screen rather than showing bare zeros:
 
-- **Sports Report** — reads `sport_bets`, which is empty until the sportsbook
-  takes stakes.
+- **Sports Report** — reads sports-category `game_rounds`, which stays empty
+  until the aggregator sends sports play.
 - **Jackpot Contribution** — needs `jackpot_contribution_percent` in platform
   settings; with no rate set every contribution is zero.
 ### Known limitation

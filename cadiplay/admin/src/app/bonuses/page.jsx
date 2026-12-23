@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { usePathname } from 'next/navigation';
 import {
   Gift,
   Plus,
@@ -17,7 +18,7 @@ import {
   Ticket,
   RefreshCw,
 } from 'lucide-react';
-import { adminApi } from '@/services/adminApi';
+import { adminApi, isDemoPath } from '@/services/adminApi';
 import {
   AdminShell,
   DataTable,
@@ -31,7 +32,7 @@ import {
   Select,
   toast,
   useAdminData,
-  money,
+  inr,
   fmtDate,
 } from '@/components/admin/AdminShell';
 
@@ -52,31 +53,13 @@ const BONUS_TYPES = [
 
 const typeMeta = (t) => BONUS_TYPES.find((x) => x.value === t) || { label: t, hint: '' };
 
-// Bonus money is stored at 100x the USDT figure in the form. Percentages and
-// the wagering multiplier are not money and stay as entered.
-const BONUS_MONEY_FIELDS = [
-  'min_deposit', 'max_bonus_cap', 'referrer_reward', 'total_budget',
-  'claim_min_balance', 'claim_min_wagering', 'claim_min_deposit_total',
-];
-
-function scaleBonusMoney(fields, factor) {
-  const next = { ...fields };
-  for (const key of BONUS_MONEY_FIELDS) {
-    if (next[key] !== '' && next[key] != null) next[key] = Number(next[key]) * factor;
-  }
-  if (next.value_type !== 'percentage' && next.value_amount !== '' && next.value_amount != null) {
-    next.value_amount = Number(next.value_amount) * factor;
-  }
-  return next;
-}
-
 const emptyBonus = {
   name: '',
   display_title: '',
   description: '',
   bonus_type: 'joining',
   value_type: 'fixed',
-  value_amount: 1,
+  value_amount: 100,
   min_deposit: 0,
   max_bonus_cap: '',
   referrer_reward: 0,
@@ -88,6 +71,9 @@ const emptyBonus = {
   per_user_limit: 1,
   total_budget: '',
   bonus_validity_days: 30,
+  // Who may receive this campaign: everybody, only selected affiliates'
+  // players, or everybody except selected affiliates' players.
+  affiliate_rule: 'all',
   // Old players. `is_new_player_only` is the exclude switch; `old_player_rule`
   // says who counts as old — registered before this bonus starts, or more
   // than `new_player_days` days ago. See bonus_services.old_player_cutoff.
@@ -115,8 +101,17 @@ const OLD_PLAYER_HINT = {
 };
 
 export default function AdminBonusesPage() {
+  // In the Demo section campaigns are a copy of live's, refreshed from live:
+  // they can be granted to demo players and revoked, but are edited on live.
+  const demo = isDemoPath(usePathname());
   const { data: bonuses, loading, reload } = useAdminData('/api/v1/admin/bonuses');
   const { data: stats, reload: reloadStats } = useAdminData('/api/v1/admin/bonuses/stats');
+  // `view=options`: the picker needs names only, not each affiliate's
+  // lifetime player money figures (which the full list computes).
+  const { data: affiliateData } = useAdminData('/api/v1/admin/affiliates?limit=1000&view=options');
+  const affiliates = Array.isArray(affiliateData)
+    ? affiliateData
+    : affiliateData?.records ?? [];
   const [tab, setTab] = useState('campaigns');
   const { data: issued, loading: issuedLoading, reload: reloadIssued } = useAdminData(
     '/api/v1/admin/bonuses/issued',
@@ -130,6 +125,7 @@ export default function AdminBonusesPage() {
 
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(emptyBonus);
+  const [selectedAffiliates, setSelectedAffiliates] = useState([]);
   const [busy, setBusy] = useState(false);
   const [granting, setGranting] = useState(null); // the bonus being granted
   const [grant, setGrant] = useState({ userId: '', amount: '', notes: '' });
@@ -155,11 +151,17 @@ export default function AdminBonusesPage() {
       toast.error('Days since registration must be at least 1');
       return;
     }
+    if (form.affiliate_rule !== 'all' && selectedAffiliates.length === 0) {
+      toast.error('Select at least one affiliate for this rule');
+      return;
+    }
     setBusy(true);
     // Empty strings → null so the backend clears optional numerics/dates.
-    const { old_player_rule, ...fields } = form;
-    const payload = scaleBonusMoney({
+    const { old_player_rule, affiliate_rule, ...fields } = form;
+    const payload = {
       ...fields,
+      // An empty exclude list is the persisted representation of "all".
+      affiliate_rule: affiliate_rule === 'include' ? 'include' : 'exclude',
       // 0 = "registered before this bonus starts"; N = "more than N days ago".
       new_player_days: old_player_rule === 'days' ? Number(form.new_player_days) : 0,
       max_bonus_cap: form.max_bonus_cap === '' ? null : form.max_bonus_cap,
@@ -172,15 +174,23 @@ export default function AdminBonusesPage() {
       promo_code: form.promo_code?.trim() || null,
       start_date: form.start_date || null,
       end_date: form.end_date || null,
-    }, 100);
+    };
     try {
+      let bonusId = editing;
       if (editing === 'new') {
-        await adminApi('/api/v1/admin/bonuses/create', { method: 'POST', body: JSON.stringify(payload) });
+        const created = await adminApi('/api/v1/admin/bonuses/create', { method: 'POST', body: JSON.stringify(payload) });
+        bonusId = created.id;
         toast.success('Bonus created');
       } else {
         await adminApi(`/api/v1/admin/bonuses/${editing}`, { method: 'PATCH', body: JSON.stringify(payload) });
         toast.success('Bonus updated');
       }
+      await adminApi(`/api/v1/admin/bo/bonuses/${bonusId}/excluded-affiliates`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          affiliate_ids: affiliate_rule === 'all' ? [] : selectedAffiliates,
+        }),
+      });
       setEditing(null);
       refreshAll();
     } catch (err) {
@@ -233,13 +243,9 @@ export default function AdminBonusesPage() {
     try {
       const res = await adminApi(`/api/v1/admin/bonuses/${granting.id}/grant`, {
         method: 'POST',
-        body: JSON.stringify({
-          userId: grant.userId,
-          amount: grant.amount ? Number(grant.amount) * 100 : null,
-          notes: grant.notes,
-        }),
+        body: JSON.stringify({ userId: grant.userId, amount: grant.amount || null, notes: grant.notes }),
       });
-      toast.success(`Granted ${money(res.amount)} to user #${grant.userId}`);
+      toast.success(`Granted ${inr(res.amount)} to user #${grant.userId}`);
       setGranting(null);
       setGrant({ userId: '', amount: '', notes: '' });
       refreshAll();
@@ -285,8 +291,24 @@ export default function AdminBonusesPage() {
     }
   };
 
-  const openEdit = (r) => {
-    setForm(scaleBonusMoney({
+  const openCreate = () => {
+    setSelectedAffiliates([]);
+    setForm(emptyBonus);
+    setEditing('new');
+  };
+
+  const openEdit = async (r) => {
+    let affiliateIds = [];
+    try {
+      const result = await adminApi(
+        `/api/v1/admin/bo/bonuses/${r.id}/excluded-affiliates`,
+      );
+      affiliateIds = result?.excluded ?? [];
+    } catch (err) {
+      toast.error(`Could not load affiliate rule: ${err.message}`);
+    }
+    setSelectedAffiliates(affiliateIds);
+    setForm({
       name: r.name,
       display_title: r.display_title || '',
       description: r.description || '',
@@ -304,6 +326,8 @@ export default function AdminBonusesPage() {
       per_user_limit: r.per_user_limit ?? '',
       total_budget: r.total_budget ?? '',
       bonus_validity_days: r.bonus_validity_days ?? 30,
+      affiliate_rule:
+        affiliateIds.length === 0 ? 'all' : (r.affiliate_rule || 'exclude'),
       is_new_player_only: !!r.is_new_player_only,
       old_player_rule: r.new_player_days > 0 ? 'days' : 'since_start',
       new_player_days: r.new_player_days > 0 ? r.new_player_days : 7,
@@ -312,7 +336,7 @@ export default function AdminBonusesPage() {
       claim_min_deposit_total: r.claim_min_deposit_total ?? '',
       start_date: toLocalInput(r.start_date),
       end_date: toLocalInput(r.end_date),
-    }, 0.01));
+    });
     setEditing(r.id);
   };
 
@@ -353,10 +377,10 @@ export default function AdminBonusesPage() {
       render: (r) => (
         <div>
           <span className="font-medium text-white">
-            {r.value_type === 'percentage' ? `${r.value_amount}%` : money(r.value_amount)}
+            {r.value_type === 'percentage' ? `${r.value_amount}%` : inr(r.value_amount)}
           </span>
           {r.bonus_type === 'referral' && r.referrer_reward > 0 && (
-            <span className="block text-xs text-slate-500">referrer {money(r.referrer_reward)}</span>
+            <span className="block text-xs text-slate-500">referrer {inr(r.referrer_reward)}</span>
           )}
         </div>
       ),
@@ -398,7 +422,7 @@ export default function AdminBonusesPage() {
       label: 'Awarded',
       render: (r) => (
         <div>
-          <span className="text-slate-300">{money(r.total_awarded)}</span>
+          <span className="text-slate-300">{inr(r.total_awarded)}</span>
           <span className="block text-xs text-slate-500">{r.total_claims} claims</span>
         </div>
       ),
@@ -409,7 +433,7 @@ export default function AdminBonusesPage() {
       label: '',
       render: (r) => (
         <div className="flex justify-end gap-1.5">
-          {r.status === 'active' ? (
+          {!demo && (r.status === 'active' ? (
             <Button variant="secondary" size="sm" icon={Pause} onClick={() => setStatus(r, 'paused')} title="Pause">
               Pause
             </Button>
@@ -417,15 +441,25 @@ export default function AdminBonusesPage() {
             <Button variant="success" size="sm" icon={Play} onClick={() => setStatus(r, 'active')} title="Activate">
               Activate
             </Button>
-          )}
-          <Button variant="secondary" size="sm" icon={Send} onClick={() => { setGranting(r); setGrant({ userId: '', amount: '', notes: '' }); }} title="Grant to a player">
+          ))}
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={Send}
+            onClick={() => { setGranting(r); setGrant({ userId: '', amount: '', notes: '' }); }}
+            title={demo ? 'Grant to a demo player' : 'Grant to a player'}
+          >
             Grant
           </Button>
-          <Button variant="secondary" size="sm" icon={Pencil} onClick={() => openEdit(r)} title="Edit">
-            Edit
-          </Button>
-          <Button variant="secondary" size="sm" icon={Copy} onClick={() => duplicate(r)} title="Duplicate" />
-          <Button variant="secondary" size="sm" icon={Trash2} onClick={() => remove(r)} title="Delete" />
+          {!demo && (
+            <>
+              <Button variant="secondary" size="sm" icon={Pencil} onClick={() => openEdit(r)} title="Edit">
+                Edit
+              </Button>
+              <Button variant="secondary" size="sm" icon={Copy} onClick={() => duplicate(r)} title="Duplicate" />
+              <Button variant="secondary" size="sm" icon={Trash2} onClick={() => remove(r)} title="Delete" />
+            </>
+          )}
         </div>
       ),
     },
@@ -440,14 +474,14 @@ export default function AdminBonusesPage() {
     ) },
     { key: 'bonus', label: 'Bonus', render: (r) => <span className="text-slate-300">{r.bonus}</span> },
     { key: 'source', label: 'Source', render: (r) => <span className="capitalize text-slate-400">{r.source}</span>, filter: 'select' },
-    { key: 'amount', label: 'Amount', render: (r) => <span className="font-medium text-white">{money(r.amount)}</span> },
+    { key: 'amount', label: 'Amount', render: (r) => <span className="font-medium text-white">{inr(r.amount)}</span> },
     {
       key: 'wagering',
       label: 'Wagering',
       render: (r) =>
         r.wagering_required > 0 ? (
           <span className="text-xs text-slate-400">
-            {money(r.wagering_completed)} / {money(r.wagering_required)}
+            {inr(r.wagering_completed)} / {inr(r.wagering_required)}
           </span>
         ) : (
           <span className="text-xs text-slate-500">—</span>
@@ -497,7 +531,7 @@ export default function AdminBonusesPage() {
     {
       key: 'amount',
       label: 'Amount',
-      render: (r) => <span className="font-medium text-white">{money(r.amount)}</span>,
+      render: (r) => <span className="font-medium text-white">{inr(r.amount)}</span>,
     },
     {
       key: 'wagering',
@@ -505,7 +539,7 @@ export default function AdminBonusesPage() {
       render: (r) =>
         r.wagering_required > 0 ? (
           <span className="text-xs text-slate-400">
-            {money(r.wagering_completed)} / {money(r.wagering_required)}
+            {inr(r.wagering_completed)} / {inr(r.wagering_required)}
           </span>
         ) : (
           <span className="text-xs text-slate-500">—</span>
@@ -526,13 +560,27 @@ export default function AdminBonusesPage() {
   return (
     <AdminShell
       title="Bonuses & Promotions"
-      subtitle="Fully controllable, money-based bonus engine"
-      actions={<Button icon={Plus} onClick={() => { setForm(emptyBonus); setEditing('new'); }}>Add bonus</Button>}
+      subtitle={
+        demo
+          ? 'Live campaigns, copied into demo — grant and revoke them on demo players'
+          : 'Fully controllable, money-based bonus engine'
+      }
+      actions={
+        demo ? null : (
+          <Button icon={Plus} onClick={openCreate}>Add bonus</Button>
+        )
+      }
     >
-      <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      {demo && (
+        <div className="mb-5 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-100">
+          Campaigns here are a copy of the live console&apos;s and refresh from it automatically. Create,
+          edit or pause campaigns in the live console; totals, claims and grants on this page are demo only.
+        </div>
+      )}
+      <div className="mb-4 grid grid-cols-2 gap-2 sm:mb-6 sm:gap-3 md:grid-cols-3 xl:grid-cols-5">
         <StatCard label="Campaigns" value={stats?.total ?? '—'} icon={Gift} accent="brand" />
         <StatCard label="Active now" value={stats?.active ?? '—'} icon={Play} accent="emerald" />
-        <StatCard label="Total awarded" value={stats ? money(stats.total_awarded) : '—'} icon={Wallet} accent="sky" />
+        <StatCard label="Total awarded" value={stats ? inr(stats.total_awarded) : '—'} icon={Wallet} accent="sky" />
         <StatCard label="Total claims" value={stats?.total_claims ?? '—'} icon={Users} accent="rose" />
         <StatCard
           label="Coupon redemptions"
@@ -542,26 +590,54 @@ export default function AdminBonusesPage() {
         />
       </div>
 
-      <div className="mb-4 flex gap-1 rounded-lg border border-slate-800 bg-slate-900 p-1 w-fit">
+      {/* Section switcher: full width, equal tabs, same look as the cashier
+          status tabs. Counts come from data this page already loads. */}
+      <div
+        role="tablist"
+        aria-label="Bonus sections"
+        className="mb-3 grid w-full grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 sm:mb-4"
+      >
         {[
-          ['campaigns', 'Campaigns'],
-          ['issued', 'Issued bonuses'],
-          ['redemptions', 'Coupon redemptions'],
-        ].map(([key, label]) => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={`rounded-md px-4 py-1.5 text-sm font-medium transition ${
-              tab === key ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+          ['campaigns', 'Campaigns', 'Campaigns', Gift, bonuses?.length],
+          ['issued', 'Issued bonuses', 'Issued', Send, issued?.length],
+          ['redemptions', 'Coupon redemptions', 'Coupons', Ticket, redemptions?.length],
+        ].map(([key, label, short, Icon, count]) => {
+          const active = tab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(key)}
+              className={`flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-semibold transition sm:gap-2 sm:px-4 sm:py-2.5 sm:text-sm md:justify-between ${
+                active
+                  ? 'bg-indigo-600 text-white shadow-sm shadow-black/30'
+                  : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+                <Icon className={`hidden h-4 w-4 shrink-0 min-[400px]:block ${active ? 'text-white' : 'text-slate-500'}`} />
+                <span className="truncate sm:hidden">{short}</span>
+                <span className="hidden truncate sm:inline">{label}</span>
+              </span>
+              {count != null && (
+                <span
+                  className={`grid h-5 min-w-[1.25rem] shrink-0 place-items-center rounded-full px-1.5 text-[10px] font-bold tabular-nums sm:text-[11px] ${
+                    active ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-500'
+                  }`}
+                >
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {tab === 'campaigns' && (
         <DataTable
+          stickyHeader
           columns={columns}
           rows={bonuses}
           loading={loading}
@@ -575,6 +651,7 @@ export default function AdminBonusesPage() {
       )}
       {tab === 'issued' && (
         <DataTable
+          stickyHeader
           columns={issuedColumns}
           rows={issued}
           loading={issuedLoading}
@@ -588,6 +665,7 @@ export default function AdminBonusesPage() {
       )}
       {tab === 'redemptions' && (
         <DataTable
+          stickyHeader
           columns={redemptionColumns}
           rows={redemptions}
           loading={redemptionsLoading}
@@ -620,7 +698,7 @@ export default function AdminBonusesPage() {
               <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="welcome100" required />
             </Field>
             <Field label="Display title (shown to players)">
-              <Input value={form.display_title} onChange={(e) => setForm({ ...form, display_title: e.target.value })} placeholder="Welcome Bonus USDT 100" />
+              <Input value={form.display_title} onChange={(e) => setForm({ ...form, display_title: e.target.value })} placeholder="Welcome Bonus ₹100" />
             </Field>
             <div className="sm:col-span-2">
               <Field label="Description">
@@ -649,21 +727,21 @@ export default function AdminBonusesPage() {
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Value type">
                 <Select value={form.value_type} onChange={(e) => setForm({ ...form, value_type: e.target.value })}>
-                  <option value="fixed">Fixed (USDT)</option>
+                  <option value="fixed">Fixed (₹)</option>
                   <option value="percentage">Percentage (%)</option>
                 </Select>
               </Field>
-              <Field label={isPercent ? 'Percentage' : 'Amount (USDT)'}>
+              <Field label={isPercent ? 'Percentage' : 'Amount (₹)'}>
                 <Input type="number" step="0.01" value={form.value_amount} onChange={(e) => setForm({ ...form, value_amount: e.target.value })} />
               </Field>
-              <Field label="Min deposit / qualifying amount (USDT)">
+              <Field label="Min deposit / qualifying amount (₹)">
                 <Input type="number" step="0.01" value={form.min_deposit} onChange={(e) => setForm({ ...form, min_deposit: e.target.value })} />
               </Field>
-              <Field label="Max bonus cap (USDT, blank = no cap)">
+              <Field label="Max bonus cap (₹, blank = no cap)">
                 <Input type="number" step="0.01" value={form.max_bonus_cap} onChange={(e) => setForm({ ...form, max_bonus_cap: e.target.value })} placeholder="No cap" />
               </Field>
               {form.bonus_type === 'referral' && (
-                <Field label="Referrer reward (USDT)">
+                <Field label="Referrer reward (₹)">
                   <Input type="number" step="0.01" value={form.referrer_reward} onChange={(e) => setForm({ ...form, referrer_reward: e.target.value })} />
                 </Field>
               )}
@@ -690,7 +768,7 @@ export default function AdminBonusesPage() {
               <Field label="Max per user (blank = unlimited)">
                 <Input type="number" value={form.per_user_limit} onChange={(e) => setForm({ ...form, per_user_limit: e.target.value })} placeholder="Unlimited" />
               </Field>
-              <Field label="Total budget cap (USDT, blank = uncapped)">
+              <Field label="Total budget cap (₹, blank = uncapped)">
                 <Input type="number" step="0.01" value={form.total_budget} onChange={(e) => setForm({ ...form, total_budget: e.target.value })} placeholder="Uncapped" />
               </Field>
               <Field label="Bonus validity (days)">
@@ -738,6 +816,97 @@ export default function AdminBonusesPage() {
 
           <hr className="border-slate-800" />
 
+          {/* Affiliate eligibility */}
+          <section>
+            <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Affiliate eligibility
+            </p>
+            <Field label="Include affiliate players in this bonus?">
+              <Select
+                value={form.affiliate_rule}
+                onChange={(e) => {
+                  const rule = e.target.value;
+                  setForm({ ...form, affiliate_rule: rule });
+                  if (rule === 'all') setSelectedAffiliates([]);
+                }}
+              >
+                <option value="all">Yes — include all affiliates</option>
+                <option value="include">Yes — include only selected affiliates</option>
+                <option value="exclude">No — exclude selected affiliates</option>
+              </Select>
+            </Field>
+
+            {form.affiliate_rule !== 'all' && (
+              <div className="mt-3">
+                <div className="mb-2 flex items-center justify-between gap-3">
+                  <p className="text-xs text-slate-400">
+                    Select affiliates ({selectedAffiliates.length} selected)
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setSelectedAffiliates(
+                        selectedAffiliates.length === affiliates.length
+                          ? []
+                          : affiliates.map((affiliate) => affiliate.id),
+                      )
+                    }
+                  >
+                    {selectedAffiliates.length === affiliates.length
+                      ? 'Unselect all'
+                      : 'Select all'}
+                  </Button>
+                </div>
+                {affiliates.length === 0 ? (
+                  <p className="rounded-lg border border-slate-800 p-4 text-sm text-slate-500">
+                    No affiliates are available.
+                  </p>
+                ) : (
+                  <div className="max-h-44 divide-y divide-slate-800 overflow-y-auto rounded-lg border border-slate-800">
+                    {affiliates.map((affiliate) => (
+                      <label
+                        key={affiliate.id}
+                        className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800/50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedAffiliates.includes(affiliate.id)}
+                          onChange={() =>
+                            setSelectedAffiliates((current) =>
+                              current.includes(affiliate.id)
+                                ? current.filter((id) => id !== affiliate.id)
+                                : [...current, affiliate.id],
+                            )
+                          }
+                          className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-indigo-500"
+                        />
+                        <span>
+                          {affiliate.name || affiliate.email || `Affiliate ${affiliate.id}`}
+                          {affiliate.code ? (
+                            <span className="ml-1 font-mono text-xs text-slate-500">
+                              ({affiliate.code})
+                            </span>
+                          ) : null}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <p className="mt-2 text-xs text-indigo-300/80">
+              {form.affiliate_rule === 'all'
+                ? 'Players from every affiliate, plus direct signups, can receive this bonus.'
+                : form.affiliate_rule === 'include'
+                  ? 'Only players referred by the selected affiliates can receive this bonus.'
+                  : 'Players referred by the selected affiliates cannot receive this bonus; all others can.'}
+            </p>
+          </section>
+
+          <hr className="border-slate-800" />
+
           {/* Old players */}
           <section>
             <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Old players</p>
@@ -781,13 +950,13 @@ export default function AdminBonusesPage() {
               only count between the start and end dates below.
             </p>
             <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="Min real balance (USDT)">
+              <Field label="Min real balance (₹)">
                 <Input type="number" step="0.01" min="0" value={form.claim_min_balance} onChange={(e) => setForm({ ...form, claim_min_balance: e.target.value })} placeholder="None" />
               </Field>
-              <Field label="Min wagered during offer (USDT)">
+              <Field label="Min wagered during offer (₹)">
                 <Input type="number" step="0.01" min="0" value={form.claim_min_wagering} onChange={(e) => setForm({ ...form, claim_min_wagering: e.target.value })} placeholder="None" />
               </Field>
-              <Field label="Min deposited during offer (USDT)">
+              <Field label="Min deposited during offer (₹)">
                 <Input type="number" step="0.01" min="0" value={form.claim_min_deposit_total} onChange={(e) => setForm({ ...form, claim_min_deposit_total: e.target.value })} placeholder="None" />
               </Field>
             </div>
@@ -840,8 +1009,8 @@ export default function AdminBonusesPage() {
           <Field label="Member ID">
             <Input type="text" inputMode="numeric" value={grant.userId} onChange={(e) => setGrant({ ...grant, userId: e.target.value })} placeholder="e.g. 10000011" required />
           </Field>
-          <Field label="Amount override (USDT, blank = the bonus's configured value)">
-            <Input type="number" step="0.01" value={grant.amount} onChange={(e) => setGrant({ ...grant, amount: e.target.value })} placeholder={granting ? String(Number(granting.value_amount) / (granting.value_type === 'percentage' ? 1 : 100)) : ''} />
+          <Field label="Amount override (₹, blank = the bonus's configured value)">
+            <Input type="number" step="0.01" value={grant.amount} onChange={(e) => setGrant({ ...grant, amount: e.target.value })} placeholder={granting ? String(granting.value_amount) : ''} />
           </Field>
           <Field label="Note (optional)">
             <Input value={grant.notes} onChange={(e) => setGrant({ ...grant, notes: e.target.value })} placeholder="Reason / campaign" />

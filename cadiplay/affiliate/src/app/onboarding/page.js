@@ -178,6 +178,23 @@ export default function OnboardingPage() {
   return (
     <OnboardingShell currentStep={step}>
 
+      {/* Sub-affiliates see who they are joining under before agreeing to terms. */}
+      {step === 1 && affiliate?.parent_name && (
+        <div className="mb-5 rounded-xl border border-brand-500/30 bg-brand-500/10 px-4 py-3 text-sm text-slate-700 dark:text-slate-200">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-brand-700 dark:text-brand-400">
+            Sub-affiliate onboarding · sponsor verified
+          </div>
+          <p className="mt-1">
+            You are joining the partner network of{' '}
+            <strong className="text-slate-900 dark:text-white">{affiliate.parent_name}</strong>.
+            {affiliate.override_rate > 0
+              ? ` They receive a ${affiliate.override_rate}% override out of your commission — it is not deducted from players or added on top.`
+              : ''}
+            {affiliate.commission_rate > 0 ? ` Your own revenue share is ${affiliate.commission_rate}%.` : ''}
+          </p>
+        </div>
+      )}
+
       {step === 1 && (
         <StepTerms
           agreed={agreedToTerms}

@@ -7,9 +7,10 @@
  * structure is kept because each step is a genuinely separate concern, but it
  * is rendered with the console's own theme rather than the reference's.
  *
- * Steps 1–4 and 6–7 write to `bonuses`; step 5 (Exclude Affiliates) and the
+ * Steps 1–4 and 6–7 write to `bonuses`; step 5's affiliate list and the
  * Coupon Sets copy are separate tables, so they are saved once the bonus row
- * exists and the wizard has an id to hang them off.
+ * exists and the wizard has an id to hang them off. Step 5's rule (include or
+ * exclude the selected affiliates) is the bonus's own `affiliate_rule`.
  */
 
 import { useState } from 'react';
@@ -34,7 +35,7 @@ const STEPS = [
   'Redemption',
   'Coupon Sets',
   'Abuse',
-  'Exclude Affiliates',
+  'Affiliates',
   'Allowed Countries',
   'Wagering Conditions',
 ];
@@ -55,6 +56,9 @@ const EMPTY = {
   old_player_rule: 'since_start',
   new_player_days: '7',
   affiliate_id: '',
+  // Affiliates step: 'all' (no filter), 'include' (only the selected
+  // affiliates' players) or 'exclude' (everyone but theirs).
+  affiliate_rule: 'all',
   parent_bonus_id: '',
   comment: '',
   // Redemption
@@ -95,6 +99,19 @@ const EMPTY = {
 };
 
 // What the chosen old-player rule means for the player, shown under the picker.
+const AFFILIATE_RULE_HINT = {
+  all: 'Every player can take this bonus, whichever affiliate referred them.',
+  include:
+    'Only players referred by the selected affiliates can take this bonus. Direct signups cannot.',
+  exclude:
+    'Players referred by the selected affiliates cannot take this bonus. Everyone else can.',
+};
+
+const affiliateLabel = (a) => {
+  const name = a.name ?? a.username ?? `Affiliate ${a.id}`;
+  return a.code ? `${name} (${a.code})` : name;
+};
+
 const OLD_PLAYER_HINT = {
   include: 'Every registered player can take this bonus.',
   since_start:
@@ -106,19 +123,40 @@ export default function CreateBonusPage() {
   const router = useRouter();
   const [step, setStep] = useState(0);
   const [form, setForm] = useState(EMPTY);
-  const [excluded, setExcluded] = useState([]);
+  // Affiliate ids picked on the Affiliates step; the rule says what they mean.
+  const [selectedAffiliates, setSelectedAffiliates] = useState([]);
+  const [affiliateSearch, setAffiliateSearch] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Affiliate list drives both the General tab's Affiliate/Ad picker and the
-  // Exclude Affiliates checkbox list.
+  // Affiliates step's checkbox list. The API returns { records: [...] }.
   const { data: affiliates } = useAdminData('/api/v1/admin/affiliates', []);
-  const affiliateRows = Array.isArray(affiliates) ? affiliates : affiliates?.rows ?? [];
+  const affiliateRows = Array.isArray(affiliates) ? affiliates : affiliates?.records ?? [];
+  const affiliateTerm = affiliateSearch.trim().toLowerCase();
+  const visibleAffiliates = affiliateTerm
+    ? affiliateRows.filter((a) =>
+        [a.name, a.code, a.email, String(a.id)].some((v) =>
+          String(v ?? '').toLowerCase().includes(affiliateTerm),
+        ),
+      )
+    : affiliateRows;
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
   const setVal = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
   const toggleAffiliate = (id) =>
-    setExcluded((xs) => (xs.includes(id) ? xs.filter((x) => x !== id) : [...xs, id]));
+    setSelectedAffiliates((xs) => (xs.includes(id) ? xs.filter((x) => x !== id) : [...xs, id]));
+
+  // Select / unselect only what the search shows, so a filtered list can be
+  // picked in one click without touching the hidden rows.
+  const allVisibleSelected =
+    visibleAffiliates.length > 0 && visibleAffiliates.every((a) => selectedAffiliates.includes(a.id));
+  const toggleVisible = () => {
+    const ids = visibleAffiliates.map((a) => a.id);
+    setSelectedAffiliates((xs) =>
+      allVisibleSelected ? xs.filter((x) => !ids.includes(x)) : [...new Set([...xs, ...ids])],
+    );
+  };
 
   const num = (v) => (v === '' || v === null ? undefined : Number(v));
 
@@ -135,6 +173,15 @@ export default function CreateBonusPage() {
     ) {
       toast.error('Days since registration must be at least 1');
       setStep(0);
+      return;
+    }
+    if (form.affiliate_rule !== 'all' && selectedAffiliates.length === 0) {
+      toast.error(
+        form.affiliate_rule === 'include'
+          ? 'Select at least one affiliate whose players can take this bonus'
+          : 'Select at least one affiliate to exclude',
+      );
+      setStep(4);
       return;
     }
     setBusy(true);
@@ -155,6 +202,8 @@ export default function CreateBonusPage() {
           // 0 = "registered before this bonus starts"; N = "more than N days ago".
           new_player_days: form.old_player_rule === 'days' ? num(form.new_player_days) : 0,
           affiliate_id: num(form.affiliate_id),
+          // 'all' is stored as an empty exclude list.
+          affiliate_rule: form.affiliate_rule === 'include' ? 'include' : 'exclude',
           parent_bonus_id: num(form.parent_bonus_id),
           comment: form.comment || undefined,
           redemption_type: form.redemption_type || undefined,
@@ -185,10 +234,11 @@ export default function CreateBonusPage() {
       const bonusId = created.id;
 
       // Sub-resources need the bonus to exist first, so they follow the create.
-      if (excluded.length) {
+      // The list is read through affiliate_rule: who is barred, or who is let in.
+      if (form.affiliate_rule !== 'all' && selectedAffiliates.length) {
         await adminApi(`/api/v1/admin/bo/bonuses/${bonusId}/excluded-affiliates`, {
           method: 'PUT',
-          body: JSON.stringify({ affiliate_ids: excluded }),
+          body: JSON.stringify({ affiliate_ids: selectedAffiliates }),
         });
       }
       if (form.display_title.trim()) {
@@ -397,7 +447,7 @@ export default function CreateBonusPage() {
                   </Select>
                 </Field>
                 <Field
-                  label={form.value_type === 'percentage' ? 'Eligible Amount In Percent' : 'Amount (USDT)'}
+                  label={form.value_type === 'percentage' ? 'Eligible Amount In Percent' : 'Amount (₹)'}
                 >
                   <Input
                     type="number"
@@ -468,47 +518,77 @@ export default function CreateBonusPage() {
             )}
 
             {step === 4 && (
-              <div>
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="font-display text-sm font-bold text-white">
-                    Excluded Affiliates
-                  </h3>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() =>
-                      setExcluded(
-                        excluded.length === affiliateRows.length
-                          ? []
-                          : affiliateRows.map((a) => a.id),
-                      )
-                    }
+              <div className="space-y-4">
+                <Field label="Affiliate eligibility">
+                  <Select
+                    value={form.affiliate_rule}
+                    onChange={set('affiliate_rule')}
                   >
-                    Select / Unselect All
-                  </Button>
-                </div>
-                {affiliateRows.length === 0 ? (
-                  <p className="py-8 text-center text-sm text-slate-500">
-                    No affiliates to exclude.
+                    <option value="all">All affiliates and direct players</option>
+                    <option value="include">Include only selected affiliates</option>
+                    <option value="exclude">Exclude selected affiliates</option>
+                  </Select>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {AFFILIATE_RULE_HINT[form.affiliate_rule]}
                   </p>
-                ) : (
-                  <div className="max-h-96 divide-y divide-slate-800 overflow-y-auto rounded-lg border border-slate-800">
-                    {affiliateRows.map((a) => (
-                      <label
-                        key={a.id}
-                        className="flex cursor-pointer items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800/50"
-                      >
-                        <input
-                          type="checkbox"
-                          className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-indigo-500 focus:ring-indigo-500/40"
-                          checked={excluded.includes(a.id)}
-                          onChange={() => toggleAffiliate(a.id)}
+                </Field>
+
+                {form.affiliate_rule !== 'all' && (
+                  <>
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                      <Field label="Find affiliate" className="min-w-64 flex-1">
+                        <Input
+                          type="search"
+                          placeholder="Name, code, email or ID"
+                          value={affiliateSearch}
+                          onChange={(e) => setAffiliateSearch(e.target.value)}
                         />
-                        {a.name ?? a.username ?? `Affiliate ${a.id}`}
-                      </label>
-                    ))}
-                  </div>
+                      </Field>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!visibleAffiliates.length}
+                        onClick={toggleVisible}
+                      >
+                        {allVisibleSelected ? 'Unselect shown' : 'Select shown'}
+                      </Button>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {selectedAffiliates.length} selected
+                    </p>
+                    {visibleAffiliates.length === 0 ? (
+                      <p className="py-8 text-center text-sm text-slate-500">
+                        {affiliateRows.length === 0
+                          ? 'No affiliates available.'
+                          : 'No affiliates match this search.'}
+                      </p>
+                    ) : (
+                      <div className="max-h-96 divide-y divide-slate-800 overflow-y-auto rounded-lg border border-slate-800">
+                        {visibleAffiliates.map((affiliate) => (
+                          <label
+                            key={affiliate.id}
+                            className="flex cursor-pointer items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800/50"
+                          >
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-indigo-500 focus:ring-indigo-500/40"
+                              checked={selectedAffiliates.includes(affiliate.id)}
+                              onChange={() => toggleAffiliate(affiliate.id)}
+                            />
+                            <span>
+                              <span className="block">{affiliateLabel(affiliate)}</span>
+                              {affiliate.email ? (
+                                <span className="block text-xs text-slate-500">
+                                  {affiliate.email}
+                                </span>
+                              ) : null}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -548,7 +628,7 @@ export default function CreateBonusPage() {
                     onChange={set('bonus_validity_days')}
                   />
                 </Field>
-                <Field label="Max bonus cap (USDT)">
+                <Field label="Max bonus cap (₹)">
                   <Input
                     type="number"
                     value={form.max_bonus_cap}
@@ -562,7 +642,7 @@ export default function CreateBonusPage() {
                     onChange={set('per_user_limit')}
                   />
                 </Field>
-                <Field label="Total budget (USDT)">
+                <Field label="Total budget (₹)">
                   <Input
                     type="number"
                     value={form.total_budget}
@@ -599,7 +679,7 @@ export default function CreateBonusPage() {
                     is met; wagering and deposits only count between Starts and Ends above.
                   </p>
                 </div>
-                <Field label="Min real balance (USDT)">
+                <Field label="Min real balance (₹)">
                   <Input
                     type="number"
                     min="0"
@@ -608,7 +688,7 @@ export default function CreateBonusPage() {
                     onChange={set('claim_min_balance')}
                   />
                 </Field>
-                <Field label="Min wagered during offer (USDT)">
+                <Field label="Min wagered during offer (₹)">
                   <Input
                     type="number"
                     min="0"
@@ -617,7 +697,7 @@ export default function CreateBonusPage() {
                     onChange={set('claim_min_wagering')}
                   />
                 </Field>
-                <Field label="Min deposited during offer (USDT)">
+                <Field label="Min deposited during offer (₹)">
                   <Input
                     type="number"
                     min="0"

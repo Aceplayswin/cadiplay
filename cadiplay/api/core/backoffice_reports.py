@@ -1,13 +1,10 @@
-"""Cashier, mailing and staff-group services for the backoffice console."""
+"""Cashier and staff-group services for the backoffice console."""
 
 from django.db.models import Count
 from django.utils import timezone
 
 from core.models import User
 from core.backoffice_models import (
-    CashierQueueItem,
-    MailConfiguration,
-    MailTemplate,
     PaymentBinRule,
     PaymentFrontendRule,
     PaymentMethod,
@@ -318,142 +315,6 @@ def save_frontend_rule(payload, rule_id=None):
     return {'id': PaymentFrontendRule.objects.create(**fields).id}
 
 
-def list_queue(params, queue_type):
-    qs = CashierQueueItem.objects.select_related('user').filter(queue_type=queue_type)
-    qs = apply_date_range(qs, params, 'created_at', 'dateFrom', 'dateTo')
-    if status := (params.get('status') or '').strip():
-        qs = qs.filter(status=status)
-    if (player_id := _int(params.get('playerId'))) is not None:
-        qs = qs.filter(user_id=player_id)
-    limit, offset = paging(params)
-    return page_result(qs.order_by('-created_at'), limit, offset, lambda q: {
-        'id': q.id,
-        'created_at': q.created_at,
-        'player': player_label(q.user) if q.user else '',
-        'player_id': q.user_id,
-        'amount': _f(q.amount),
-        'currency': q.currency,
-        'reason': q.reason,
-        'status': q.status,
-        'notes': q.notes,
-        'resolved_at': q.resolved_at,
-    })
-
-
-def resolve_queue_item(item_id, status, admin_id, notes=None):
-    try:
-        item = CashierQueueItem.objects.get(id=item_id)
-    except CashierQueueItem.DoesNotExist:
-        raise ValueError('Queue item not found')
-    if status not in ('approved', 'rejected'):
-        raise ValueError('Status must be approved or rejected')
-    if item.status != 'pending':
-        raise ValueError(f'Item is already {item.status}')
-    item.status = status
-    item.resolved_by = admin_id
-    item.resolved_at = timezone.now()
-    if notes:
-        item.notes = notes
-    item.save()
-    return {'id': item.id, 'status': item.status}
-
-
-# --------------------------------------------------------------------------
-# Mailing
-# --------------------------------------------------------------------------
-
-def list_templates(params):
-    qs = MailTemplate.objects.all()
-    if name := (params.get('name') or '').strip():
-        qs = qs.filter(name__icontains=name)
-    if channel := (params.get('channel') or '').strip():
-        qs = qs.filter(channel=channel)
-    limit, offset = paging(params)
-    return page_result(qs.order_by('-created_at'), limit, offset, lambda t: {
-        'id': t.id,
-        'name': t.name,
-        'subject': t.subject,
-        'channel': t.channel,
-        'language': t.language,
-        'event_key': t.event_key,
-        'is_active': t.is_active,
-        'created_at': t.created_at,
-        'updated_at': t.updated_at,
-    })
-
-
-def get_template(template_id):
-    try:
-        t = MailTemplate.objects.get(id=template_id)
-    except MailTemplate.DoesNotExist:
-        raise ValueError('Template not found')
-    return {
-        'id': t.id, 'name': t.name, 'subject': t.subject, 'channel': t.channel,
-        'language': t.language, 'body': t.body, 'event_key': t.event_key,
-        'is_active': t.is_active,
-    }
-
-
-def save_template(payload, admin_id, template_id=None):
-    name = (payload.get('name') or '').strip()
-    if not name:
-        raise ValueError('Template name is required')
-    channel = (payload.get('channel') or 'email').strip()
-    if channel not in ('email', 'sms', 'both'):
-        raise ValueError('Channel must be email, sms or both')
-    # An email needs a subject line; an SMS has none by nature.
-    if channel in ('email', 'both') and not (payload.get('subject') or '').strip():
-        raise ValueError('Subject is required for email templates')
-
-    fields = {
-        'name': name,
-        'subject': (payload.get('subject') or '').strip() or None,
-        'channel': channel,
-        'language': (payload.get('language') or 'en').strip(),
-        'body': payload.get('body') or '',
-        'event_key': (payload.get('event_key') or '').strip() or None,
-        'is_active': bool(payload.get('is_active', True)),
-    }
-    if template_id:
-        updated = MailTemplate.objects.filter(id=template_id).update(**fields)
-        if not updated:
-            raise ValueError('Template not found')
-        return {'id': template_id}
-    return {'id': MailTemplate.objects.create(created_by=admin_id, **fields).id}
-
-
-def delete_template(template_id):
-    deleted, _ = MailTemplate.objects.filter(id=template_id).delete()
-    if not deleted:
-        raise ValueError('Template not found')
-    return {'deleted': True}
-
-
-def get_configuration(scope):
-    if scope not in ('casino', 'email_sms'):
-        raise ValueError('Unknown configuration scope')
-    return {
-        c.config_key: c.config_value
-        for c in MailConfiguration.objects.filter(scope=scope)
-    }
-
-
-def save_configuration(scope, values, admin_id):
-    if scope not in ('casino', 'email_sms'):
-        raise ValueError('Unknown configuration scope')
-    if not isinstance(values, dict):
-        raise ValueError('Configuration must be an object')
-    for key, value in values.items():
-        MailConfiguration.objects.update_or_create(
-            scope=scope, config_key=str(key)[:80],
-            defaults={
-                'config_value': None if value is None else str(value),
-                'updated_by': admin_id,
-            },
-        )
-    return get_configuration(scope)
-
-
 # --------------------------------------------------------------------------
 # Staff groups / permissions
 # --------------------------------------------------------------------------
@@ -514,6 +375,7 @@ def save_staff_group(payload, admin_id, group_id=None):
         group = StaffGroup.objects.filter(id=group_id).first()
         if not group:
             raise ValueError('Group not found')
+        _assert_actor_keeps_role(admin_id, group, payload)
         group.name = name
         group.description = (payload.get('description') or '').strip() or None
         group.is_active = bool(payload.get('is_active', True))
@@ -541,6 +403,33 @@ def save_staff_group(payload, admin_id, group_id=None):
                 group_id=group.id, module=module, permission=permission
             )
     return {'id': group.id}
+
+
+def _assert_actor_keeps_role(admin_id, group, payload):
+    """Refuse an edit that would lock the editor out of Users & Roles."""
+    if not admin_id:
+        return
+    if not User.objects.filter(id=admin_id, staff_group_id=group.id).exists():
+        return
+    will_active = bool(payload.get('is_active', group.is_active))
+    if not will_active:
+        raise ValueError(
+            'Your own role has to stay active so you can still manage access'
+        )
+    perms = payload.get('permissions')
+    if perms is None:
+        keeps = StaffGroupPermission.objects.filter(
+            group_id=group.id, module='access', permission='view',
+        ).exists()
+    else:
+        keeps = any(
+            str(p.get('module')) == 'access' and str(p.get('permission')) == 'view'
+            for p in perms
+        )
+    if not keeps:
+        raise ValueError(
+            'Your own role has to include Users & Roles, so you can still manage access'
+        )
 
 
 def delete_staff_group(group_id):

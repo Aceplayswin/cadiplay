@@ -11,7 +11,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { formatAmountNumber, toDisplayAmount, toStoredAmount } from '@/lib/money';
 import {
   Banknote,
   Bitcoin,
@@ -87,6 +86,10 @@ export default function Theme1Deposit() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
   const [receipt, setReceipt] = useState(null); // { amount, reference, method }
+  // One request at a time: the API refuses a new one until the admin approves
+  // or rejects the open request, so the form stays locked until then.
+  const [hasPending, setHasPending] = useState(false);
+  const [pendingChecked, setPendingChecked] = useState(false);
 
   const {
     methods,
@@ -95,10 +98,9 @@ export default function Theme1Deposit() {
   } = useDepositMethods(isHydrated && Boolean(token));
 
   const numAmount = parseFloat(amount) || 0;
-  const storedAmount = toStoredAmount(numAmount);
-  const valid = storedAmount >= MIN_DEPOSIT;
+  const valid = numAmount >= MIN_DEPOSIT;
   const selected = methods.find((m) => m.code === methodCode) ?? null;
-  const limit = amountWithinLimits(selected, storedAmount);
+  const limit = amountWithinLimits(selected, numAmount);
 
   useEffect(() => {
     hydrate();
@@ -107,6 +109,27 @@ export default function Theme1Deposit() {
   useEffect(() => {
     if (isHydrated && !token) router.replace('/login');
   }, [isHydrated, token, router]);
+
+  const loadPending = () =>
+    api('/api/v1/wallet')
+      .then((w) => setHasPending(Boolean(w?.hasPendingDeposit)))
+      .catch(() => {});
+
+  useEffect(() => {
+    if (!token) return undefined;
+    let cancelled = false;
+    api('/api/v1/wallet')
+      .then((w) => {
+        if (!cancelled) setHasPending(Boolean(w?.hasPendingDeposit));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setPendingChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   // Preselect the first admin method; drop a selection the admin has since
   // disabled so the player cannot proceed with a method that no longer exists.
@@ -185,7 +208,7 @@ export default function Theme1Deposit() {
       const res = await api('/api/v1/wallet/deposit', {
         method: 'POST',
         body: JSON.stringify({
-          amount: storedAmount,
+          amount: numAmount,
           paymentMethod: selected.code,
           referenceNumber: reference.trim() || null,
           paymentProofUrl: proofUrl || null,
@@ -193,7 +216,8 @@ export default function Theme1Deposit() {
         }),
       });
       setTransactionId(res.transactionId);
-      setReceipt({ amount: storedAmount, reference: reference.trim() || '—', method: selected.name });
+      setReceipt({ amount: numAmount, reference: reference.trim() || '—', method: selected.name });
+      setHasPending(true);
       setStep('done');
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Could not submit the deposit';
@@ -204,6 +228,7 @@ export default function Theme1Deposit() {
       setError(msg);
     } finally {
       setSubmitting(false);
+      loadPending();
     }
   };
 
@@ -217,12 +242,17 @@ export default function Theme1Deposit() {
     setError(null);
   };
 
-  if (!isHydrated || !token) return null;
+  if (!isHydrated || !token || !pendingChecked) return null;
+
+  // An open request (including one placed from another tab) blocks a new one
+  // until an admin approves or rejects it. The receipt just submitted still
+  // shows; only a fresh form is locked.
+  const formLocked = hasPending && step !== 'done';
 
   return (
     <main className="mx-auto max-w-xl flex-1 px-4 py-8">
       <h1 className="text-2xl font-bold">Deposit</h1>
-      {step !== 'done' && <Stepper steps={STEPS} current={stepIndex} />}
+      {!formLocked && step !== 'done' && <Stepper steps={STEPS} current={stepIndex} />}
 
       {error && (
         <p className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400">
@@ -230,13 +260,30 @@ export default function Theme1Deposit() {
         </p>
       )}
 
+      {formLocked && (
+        <section className="card-glass mt-6 p-8 text-center">
+          <Clock className="mx-auto h-14 w-14 text-brand-400" />
+          <h2 className="mt-4 text-xl font-bold">Deposit pending approval</h2>
+          <p className="mt-2 text-sm text-slate-400">
+            You already have a deposit request awaiting approval. You can place a new
+            one once it has been approved or rejected.
+          </p>
+          <Link
+            href="/wallet"
+            className="mt-6 inline-block rounded-xl bg-brand-500 px-6 py-3 font-semibold text-surface-900 transition hover:bg-brand-400"
+          >
+            Go to wallet
+          </Link>
+        </section>
+      )}
+
       {/* ── Step 1: Amount ── */}
-      {step === 'amount' && (
+      {!formLocked && step === 'amount' && (
         <div className="mt-6 space-y-6">
           <section className="card-glass p-6">
             <label className="text-sm text-slate-400">Enter amount</label>
             <div className="mt-2 flex items-center rounded-lg border border-white/10 bg-surface-700 px-4">
-              <span className="text-2xl text-slate-500">USDT </span>
+              <span className="text-2xl text-slate-500">₹</span>
               <input
                 type="number"
                 value={amount}
@@ -251,16 +298,16 @@ export default function Theme1Deposit() {
                 <button
                   key={a}
                   type="button"
-                  onClick={() => setAmount(String(toDisplayAmount(a)))}
+                  onClick={() => setAmount(String(a))}
                   className={`rounded-lg px-4 py-2 text-sm transition ${
-                    storedAmount === a ? 'bg-brand-500 text-surface-900' : 'bg-surface-700 hover:bg-brand-500/20'
+                    numAmount === a ? 'bg-brand-500 text-surface-900' : 'bg-surface-700 hover:bg-brand-500/20'
                   }`}
                 >
-                  USDT {formatAmountNumber(a)}
+                  ₹{a.toLocaleString('en-IN')}
                 </button>
               ))}
             </div>
-            <p className="mt-3 text-xs text-slate-500">Minimum deposit USDT {formatAmountNumber(MIN_DEPOSIT)}.</p>
+            <p className="mt-3 text-xs text-slate-500">Minimum deposit ₹{MIN_DEPOSIT}.</p>
           </section>
 
           <button
@@ -275,13 +322,13 @@ export default function Theme1Deposit() {
       )}
 
       {/* ── Step 2: Method (the admin's list) ── */}
-      {step === 'method' && (
+      {!formLocked && step === 'method' && (
         <div className="mt-6 space-y-6">
           <section className="card-glass p-6">
             <div className="flex items-center justify-between">
               <span className="text-sm text-slate-400">Depositing</span>
               <span className="text-lg font-bold text-gradient-gold">
-                USDT {formatAmountNumber(storedAmount)}
+                ₹{numAmount.toLocaleString('en-IN')}
               </span>
             </div>
             <h2 className="mt-5 text-sm font-semibold uppercase tracking-wide text-slate-400">
@@ -347,22 +394,22 @@ export default function Theme1Deposit() {
               disabled={!selected || !limit.ok}
               className="flex-[2] rounded-xl bg-brand-500 py-4 font-semibold text-surface-900 transition hover:bg-brand-400 disabled:opacity-50"
             >
-              Continue to pay USDT {formatAmountNumber(storedAmount)}
+              Continue to pay ₹{numAmount.toLocaleString('en-IN')}
             </button>
           </div>
         </div>
       )}
 
       {/* ── Step 3: Pay (the destination for this method's type) ── */}
-      {step === 'pay' && selected && (
+      {!formLocked && step === 'pay' && selected && (
         <div className="mt-6 space-y-6">
           <section className="card-glass flex items-center justify-between p-5">
             <div>
               <p className="text-sm font-semibold">Pay with {selected.name}</p>
-              <p className="text-xs text-slate-500">Amount USDT {formatAmountNumber(storedAmount)}</p>
+              <p className="text-xs text-slate-500">Amount ₹{numAmount.toLocaleString('en-IN')}</p>
             </div>
             <span className="text-lg font-bold text-gradient-gold">
-              USDT {formatAmountNumber(storedAmount)}
+              ₹{numAmount.toLocaleString('en-IN')}
             </span>
           </section>
 
@@ -474,11 +521,11 @@ export default function Theme1Deposit() {
             <Clock className="mx-auto h-14 w-14 text-brand-400" />
             <h2 className="mt-4 text-xl font-bold">Deposit submitted</h2>
             <p className="mt-1 text-sm text-slate-400">
-              USDT {formatAmountNumber(receipt.amount)} is awaiting confirmation. Your wallet
+              ₹{Number(receipt.amount).toLocaleString('en-IN')} is awaiting confirmation. Your wallet
               will be credited once our team approves the payment.
             </p>
             <div className="mt-6 space-y-2 rounded-xl border border-white/5 bg-white/[0.02] p-4 text-left text-sm">
-              <Row label="Amount" value={`USDT ${formatAmountNumber(receipt.amount)}`} />
+              <Row label="Amount" value={`₹${Number(receipt.amount).toLocaleString('en-IN')}`} />
               <Row label="Method" value={receipt.method} />
               <Row label="Reference" value={receipt.reference} />
               <Row label="Transaction ID" value={`#${transactionId}`} />
@@ -486,13 +533,19 @@ export default function Theme1Deposit() {
             </div>
           </section>
           <div className="flex gap-3">
-            <button
-              type="button"
-              onClick={reset}
-              className="flex-1 rounded-xl border border-white/15 py-4 text-sm font-semibold text-white transition hover:bg-white/5"
-            >
-              New deposit
-            </button>
+            {hasPending ? (
+              <p className="flex-1 rounded-xl border border-white/10 px-4 py-4 text-center text-sm text-slate-400">
+                You can place a new deposit once this one is approved or rejected.
+              </p>
+            ) : (
+              <button
+                type="button"
+                onClick={reset}
+                className="flex-1 rounded-xl border border-white/15 py-4 text-sm font-semibold text-white transition hover:bg-white/5"
+              >
+                New deposit
+              </button>
+            )}
             <Link
               href="/wallet"
               className="flex-1 rounded-xl bg-brand-500 py-4 text-center font-semibold text-surface-900 transition hover:bg-brand-400"

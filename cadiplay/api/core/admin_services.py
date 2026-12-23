@@ -1,6 +1,7 @@
 """Admin-only business logic for the management panel."""
 
 import json
+import logging
 import re
 import secrets
 import uuid
@@ -10,10 +11,11 @@ from decimal import Decimal
 from django.core.files.storage import default_storage
 from django.db.models import Count, F, Q, Sum
 from django.db.models.functions import Abs, TruncDate
+from django.db.utils import DataError
 from django.utils import timezone
 
+from core import file_log_store
 from core.models import (
-    AiCallLog,
     Banner,
     Faq,
     Bonus,
@@ -24,7 +26,9 @@ from core.models import (
     GameProvider,
     GameRound,
     GameSession,
+    ManualWalletAdjustment,
     PlatformSetting,
+    CARD_LAYOUTS,
     PromotionPoster,
     Transaction,
     User,
@@ -32,10 +36,10 @@ from core.models import (
     UserSetting,
     Wallet,
 )
-from core.agent_models import SportBet
 from core.backoffice_models import (
-    LoginHistory,
     PaymentProvider,
+    StaffGroup,
+    StaffGroupPermission,
 )
 from core.repositories import (
     GameRoundRepository,
@@ -45,11 +49,20 @@ from core.repositories import (
     invalidate_provider_cache,
     sports_category_slugs,
 )
-from core import bonus_services, game_services
-from core.money import present_currency
-from core.data_export import IST, fmt_when, fmt_when_ist
-from core.services import get_user_settings, hash_password
-from tenants.state import get_current_tenant_id, tenant_atomic
+from core import bonus_services, game_services, wallet_adjustments
+from core.data_export import IST, fmt_when
+from core.game_schemas import ManualResultRequest, provider_bet_id
+from core.services import (
+    end_admin_sessions,
+    get_user_settings,
+    hash_password,
+    player_list_rows,
+    start_admin_session,
+)
+from core.demo_environment import player_scope
+from tenants.state import LIVE_DB_ALIAS, get_current_tenant_id, tenant_atomic
+
+logger = logging.getLogger(__name__)
 
 UPLOAD_ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg'}
 UPLOAD_MAX_BYTES = 5 * 1024 * 1024
@@ -92,7 +105,7 @@ def _serialize_user(u: User, wallet: Wallet | None = None, user_settings: UserSe
         'state': u.state,
         'signup_ip': u.signup_ip,
         'created_by': u.created_by,
-        'currency': present_currency(prefs.currency if prefs else None),
+        'currency': prefs.currency if prefs else 'INR',
         'account_status': u.account_status,
         'phone_verified': prefs.phone_verified if prefs else False,
         'fraud_score': prefs.fraud_score if prefs else 0,
@@ -189,18 +202,106 @@ def list_admin_transactions(
     user_id: int | None = None,
     limit: int = 50,
     offset: int = 0,
+    date_from=None,
+    date_to=None,
 ) -> list[dict]:
     qs = Transaction.objects.select_related('user').order_by('-created_at')
     if tx_type:
-        qs = qs.filter(type=tx_type)
+        qs = qs.filter(_ledger_type_filter(tx_type))
     if status:
         qs = qs.filter(status=status)
     if user_id:
         qs = qs.filter(user_id=user_id)
+    if date_from:
+        qs = qs.filter(created_at__date__gte=date_from)
+    if date_to:
+        qs = qs.filter(created_at__date__lte=date_to)
     rows = list(qs[offset : offset + limit])
-    return [
-        _serialize_transaction(t, games=_transaction_games(rows)) for t in rows
-    ]
+    # Manual adjustments name the admin who made them.
+    return wallet_adjustments.attach(_one_row_per_bet(rows, _transaction_games(rows)))
+
+
+# The Transactions page's Type filter: the ledger types, plus the two manual
+# adjustment wallets. "Bonus credit" there means promotions, since a manual
+# Bonus Money adjustment is listed under its own choice.
+MANUAL_ADJUSTMENT_FILTERS = {
+    'manual_adjustment': None,
+    'manual_real_money': wallet_adjustments.REAL_MONEY,
+    'manual_bonus_money': wallet_adjustments.BONUS_MONEY,
+}
+
+
+def _ledger_type_filter(tx_type: str) -> Q:
+    if tx_type in MANUAL_ADJUSTMENT_FILTERS:
+        category = MANUAL_ADJUSTMENT_FILTERS[tx_type]
+        if category is None:
+            return wallet_adjustments.manual_q()
+        return wallet_adjustments.category_q(category)
+    if tx_type == Transaction.TxType.BONUS_CREDIT:
+        return Q(type=tx_type) & ~wallet_adjustments.category_q(
+            wallet_adjustments.BONUS_MONEY
+        )
+    return Q(type=tx_type)
+
+
+def _bet_description(newest_note: str | None, result: str | None) -> str | None:
+    """Description for a bet's single row. A plain Win/Loss note only gives the
+    direction of the ledger row it came from, so it follows the bet's result;
+    a manual settlement's note is kept as written."""
+    if result == 'pending':
+        return 'Pending'
+    if newest_note in ('Win', 'Loss') and result is not None:
+        return 'Win' if result == 'won' else 'Loss'
+    return newest_note
+
+
+def _one_row_per_bet(rows: list[Transaction], games: dict) -> list[dict]:
+    """Serialize a newest-first page of the ledger so it reads one row per bet.
+
+    A bet whose payout came after its stake has a ledger row for each, under
+    different serials of the same round. The page keeps the oldest of them
+    (the stake, when it is on the page) and folds the rest into it, so the row
+    reads Balance Before − Bet = Balance After, then Balance After plus the
+    payout = Balance After Result. Other bets settled in between are left out,
+    so every row adds up. The stored balance_after, notes and settled_at are
+    left as they are for the transaction popup, which reads the same row.
+    """
+    def round_of(t):
+        if t.type != Transaction.TxType.BET_SETTLEMENT:
+            return None
+        return games.get(t.reference_number or '', {}).get('round_pk')
+
+    newest_note, bet_row = {}, {}
+    for t in rows:
+        pk = round_of(t)
+        if pk is not None:
+            newest_note.setdefault(pk, t.notes)
+            bet_row[pk] = t.id
+
+    out = []
+    for t in rows:
+        pk = round_of(t)
+        if pk is not None and bet_row[pk] != t.id:
+            continue
+        row = _serialize_transaction(t, games=games)
+        row['description'] = t.notes
+        row['balance_after_stake'] = None
+        row['balance_after_result'] = None
+        if pk is not None:
+            game = games[t.reference_number]
+            before = game['balance_before']
+            if before is not None:
+                after_stake = Decimal(str(before)) - Decimal(str(game['bet_amount']))
+                row['balance_after_stake'] = float(after_stake)
+                if game['result'] != 'pending':
+                    row['balance_after_result'] = float(
+                        after_stake + Decimal(str(game['win_amount']))
+                    )
+            row['description'] = _bet_description(newest_note[pk], game['result'])
+            if game['round_settled_at'] is not None:
+                row['bet_settled_at'] = game['round_settled_at'].isoformat()
+        out.append(row)
+    return out
 
 
 def _transaction_games(transactions: list[Transaction]) -> dict:
@@ -226,12 +327,24 @@ def _transaction_games(transactions: list[Transaction]) -> dict:
         )
         .filter(Q(serial_number__in=refs) | Q(stake_serial__in=refs))
     )
+    rounds = list(rounds)
+    bet_ids = game_services.stake_bet_ids(
+        [r.stake_serial or r.serial_number for r in rounds]
+    )
     mapping = {}
     for r in rounds:
         net = r.win_amount - r.bet_amount
         is_pending = r.settle_status == GameRound.SettleStatus.PENDING
         game_name, category, provider = game_services.displayed_game(r)
         entry = {
+            # The stake and payout serials both resolve here, so ledger rows
+            # are grouped per bet by this, not by their reference.
+            'round_pk': r.id,
+            'round_settled_at': r.settled_at,
+            # The sportsbook's bet id, which the panel shows in place of the
+            # round reference; None for casino rounds.
+            'bet_id': bet_ids.get(r.stake_serial or r.serial_number),
+            'game_round': r.game_round,
             'game_name': game_name,
             'game_category': category,
             'game_provider': provider,
@@ -267,7 +380,14 @@ def _serialize_transaction(t: Transaction, games: dict | None = None) -> dict:
         'currency': t.currency,
         'status': t.status,
         'payment_method': t.payment_method,
+        # Real Money / Bonus Money for a manual wallet adjustment, else None.
+        **wallet_adjustments.describe(t),
         'reference_number': t.reference_number,
+        # Sportsbook bet id for a bet settlement; the panel shows it in place
+        # of the reference when there is one.
+        'bet_id': game.get('bet_id'),
+        # The provider's round number behind a bet settlement.
+        'game_round': game.get('game_round'),
         # Player-uploaded screenshot backing a manual deposit, for admin review.
         'payment_proof_url': t.payment_proof_url,
         'notes': t.notes,
@@ -331,10 +451,10 @@ def _apply_cashier_date_range(qs, date_from=None, date_to=None):
     """Restrict cashier rows to an inclusive created_at range of IST days.
 
     The console shows every stamp in IST, so the dates it sends are IST calendar
-    days and each bound is an IST midnight. A plain ``created_at__date`` compares
-    in settings.TIME_ZONE (UTC) instead, which moved anything raised between
-    00:00 and 05:30 IST onto the previous day — a deposit requested just after
-    midnight was missing from "today" on the Deposits page.
+    days and each bound is an IST midnight. The bounds are pinned to IST rather
+    than settings.TIME_ZONE, so they stay right even if that setting changes
+    (while it was UTC, ``created_at__date`` moved anything raised between 00:00
+    and 05:30 IST onto the previous day).
     """
     if date_from:
         qs = qs.filter(created_at__gte=datetime.combine(date_from, time.min, IST))
@@ -346,23 +466,28 @@ def _apply_cashier_date_range(qs, date_from=None, date_to=None):
 
 
 def _cashier_type_filter(tx_type: str) -> Q:
-    """Match a review-tab type plus admin adjustments moving money the same way.
+    """The rows a Deposits or Withdrawals page and report list.
 
-    A manual wallet adjustment (see wallet_adjustment()) is stored as
-    type=adjustment rather than deposit/withdrawal, but it credits or debits
-    real balance just the same. The console's Deposits/Withdrawals pages fold
-    it in, split by the sign of the amount, the same way the player-profile
-    cashier tables already do (see _cashier_rows/_tx_playable_delta).
+    Deposits list payment deposits and every manual wallet adjustment (Real
+    Money and Bonus Money, additions and deductions), each row tagged with its
+    category so none is mistaken for a payment (see
+    wallet_adjustments.KIND_LABELS). Withdrawals list payout requests only.
+
+    This is the listing, not a money total: payment totals are type=deposit /
+    type=withdrawal alone, and manual adjustments are summed on their own.
     """
     if tx_type == Transaction.TxType.DEPOSIT:
-        return Q(type=Transaction.TxType.DEPOSIT) | Q(
-            type=Transaction.TxType.ADJUSTMENT, amount__gte=0
-        )
-    if tx_type == Transaction.TxType.WITHDRAWAL:
-        return Q(type=Transaction.TxType.WITHDRAWAL) | Q(
-            type=Transaction.TxType.ADJUSTMENT, amount__lt=0
-        )
+        return Q(type=Transaction.TxType.DEPOSIT) | wallet_adjustments.manual_q()
     return Q(type=tx_type)
+
+
+def _cashier_category_filter(tx_type: str, category: str | None) -> Q:
+    """The Deposits page's Category filter. Withdrawals have no categories."""
+    if not category or category == 'all':
+        return Q()
+    if tx_type != Transaction.TxType.DEPOSIT:
+        raise ValueError('Only deposits have categories')
+    return wallet_adjustments.kind_q(category)
 
 
 def _apply_limit(qs, offset: int = 0, limit: int | None = None):
@@ -381,12 +506,17 @@ def list_cashier_requests(
     date_from=None,
     date_to=None,
     pending_oldest_first: bool = True,
+    category: str | None = None,
+    user_id: int | None = None,
 ) -> list[dict]:
     """Deposits/withdrawals for one review tab, newest first.
 
     Pending is ordered oldest-first by default: that tab is a work queue, and
     the request that has waited longest is the one to action next. Pass
     ``pending_oldest_first=False`` to list it newest-first like the other tabs.
+    ``category`` narrows deposits to regular deposits, all manual adjustments
+    or one manual kind (see wallet_adjustments.kind_q). ``user_id`` narrows
+    the list to one player.
     """
     # "all" is the Status filter's no-filter choice: every request across the
     # three review tabs in one list.
@@ -397,51 +527,137 @@ def list_cashier_requests(
     if not statuses:
         raise ValueError(f'Unknown tab "{tab}"')
 
-    qs = Transaction.objects.select_related('user').filter(
-        _cashier_type_filter(tx_type), status__in=statuses
+    qs = Transaction.objects.select_related('user', 'user__usersetting').filter(
+        _cashier_type_filter(tx_type),
+        _cashier_category_filter(tx_type, category),
+        status__in=statuses,
     )
-    qs = _apply_cashier_date_range(qs, date_from, date_to)
+    qs = _apply_cashier_date_range(_for_player(qs, user_id), date_from, date_to)
     oldest_first = tab == 'pending' and pending_oldest_first
     qs = qs.order_by('created_at' if oldest_first else '-created_at')
     rows = list(_apply_limit(qs, offset, limit))
+
+    # Resolve each player's affiliate in one query so the Affiliate column
+    # costs a fixed number of queries regardless of page size.
+    def _affiliate_id(t):
+        prefs = get_user_settings(t.user) if t.user_id else None
+        return prefs.affiliate_id if prefs else None
+
+    affiliate_ids = {aid for aid in map(_affiliate_id, rows) if aid}
+    affiliate_meta: dict = {}
+    if affiliate_ids:
+        from core.affiliate_models import Affiliate
+
+        affiliate_meta = {
+            a['id']: a
+            for a in Affiliate.objects.filter(id__in=affiliate_ids).values('id', 'name', 'code')
+        }
+
     # Adjustments are stored signed (debit negative); every other row here is
-    # already a plain magnitude, so abs() is a no-op for them.
+    # already a plain magnitude, so abs() is a no-op for them. signed_amount
+    # keeps the direction for the page, which shows a deduction as one.
     out = []
     for t in rows:
         row = _serialize_transaction(t)
+        row['signed_amount'] = row['amount']
         row['amount'] = abs(row['amount'])
+        affiliate = affiliate_meta.get(_affiliate_id(t))
+        row['affiliate_name'] = affiliate['name'] if affiliate else None
+        row['affiliate_code'] = affiliate['code'] if affiliate else None
         out.append(row)
-    return out
+    return wallet_adjustments.attach(out)
 
 
-def count_cashier_requests(tx_type: str, date_from=None, date_to=None) -> dict:
-    """Tab badge counts plus amount sums for the cashier summary cards.
+def _for_player(qs, user_id: int | None):
+    """The Deposits and Withdrawals pages' player filter."""
+    return qs if user_id is None else qs.filter(user_id=user_id)
 
-    Returns per-tab request counts (for the Pending/Approved/Rejected badges)
-    and `sums` with the rupee total in each tab plus an overall total.
-    Optional date_from/date_to limit both counts and sums to that created_at range.
+
+def count_cashier_requests(
+    tx_type: str, date_from=None, date_to=None, category: str | None = None,
+    user_id: int | None = None,
+) -> dict:
+    """Tab badge counts plus the totals on the cashier summary cards.
+
+    The badges count the rows each tab lists, so on Deposits they include
+    manual adjustments (narrowed by ``category``, like the list). ``sums`` and
+    ``payment_counts`` are payments only, real deposits or payouts, so a manual
+    adjustment is never added to a payment total. Deposits also get
+    ``manual``: the count and signed amount of each manual kind, and the net
+    change per wallet. Optional date_from/date_to limit everything to that
+    created_at range, and ``user_id`` to one player.
     """
-    qs = _apply_cashier_date_range(
-        Transaction.objects.filter(_cashier_type_filter(tx_type)), date_from, date_to
+    listed = _apply_cashier_date_range(
+        _for_player(Transaction.objects.filter(
+            _cashier_type_filter(tx_type), _cashier_category_filter(tx_type, category)
+        ), user_id),
+        date_from, date_to,
+    )
+    listed_by_status = {
+        row['status']: row['n'] for row in listed.values('status').annotate(n=Count('id'))
+    }
+    payments = _apply_cashier_date_range(
+        _for_player(Transaction.objects.filter(type=tx_type), user_id), date_from, date_to
     )
     by_status = {
         row['status']: row
-        for row in qs.values('status').annotate(
+        for row in payments.values('status').annotate(
             n=Count('id'), amount=Sum(Abs('amount'))
         )
     }
 
     counts = {}
+    payment_counts = {}
     tab_amounts = {}
     for tab, statuses in CASHIER_TABS.items():
-        counts[tab] = sum(by_status.get(s, {}).get('n', 0) for s in statuses)
+        counts[tab] = sum(listed_by_status.get(s, 0) for s in statuses)
+        payment_counts[tab] = sum(by_status.get(s, {}).get('n', 0) for s in statuses)
         tab_amounts[tab] = sum(
             (by_status.get(s, {}).get('amount') or Decimal('0')) for s in statuses
         )
+    payment_counts['total'] = sum(payment_counts.values())
 
     sums = {tab: float(amt) for tab, amt in tab_amounts.items()}
     sums['total'] = float(sum(tab_amounts.values(), Decimal('0')))
-    return {**counts, 'sums': sums}
+    result = {**counts, 'sums': sums, 'payment_counts': payment_counts}
+    if tx_type == Transaction.TxType.DEPOSIT:
+        result['manual'] = _manual_adjustment_totals(
+            _apply_cashier_date_range(
+                _for_player(Transaction.objects.all(), user_id), date_from, date_to)
+        )
+    return result
+
+
+def _manual_adjustment_totals(qs) -> dict:
+    """Count and signed amount of each manual kind in ``qs``, in one query.
+
+    Deductions are negative, so ``net`` per wallet is a plain sum: what the
+    admins' adjustments did to that wallet over the period.
+    """
+    aggregates = {}
+    for kind in wallet_adjustments.MANUAL_KINDS:
+        match = wallet_adjustments.kind_q(kind)
+        aggregates[f'{kind}_n'] = Count('id', filter=match)
+        aggregates[f'{kind}_amount'] = Sum('amount', filter=match)
+    row = qs.filter(
+        wallet_adjustments.manual_q(), status=Transaction.Status.COMPLETED
+    ).aggregate(**aggregates)
+    out = {
+        kind: {
+            'label': wallet_adjustments.KIND_LABELS[kind],
+            'count': row[f'{kind}_n'] or 0,
+            'amount': float(row[f'{kind}_amount'] or 0),
+        }
+        for kind in wallet_adjustments.MANUAL_KINDS
+    }
+    out['net'] = {
+        category: round(
+            out[f'{category}_addition']['amount'] + out[f'{category}_deduction']['amount'], 2
+        )
+        for category in wallet_adjustments.CATEGORIES
+    }
+    out['count'] = sum(out[kind]['count'] for kind in wallet_adjustments.MANUAL_KINDS)
+    return out
 
 
 def _serialize_category(c: GameCategory) -> dict:
@@ -926,6 +1142,13 @@ def _clean_bonus_payload(data: dict) -> dict:
         updates['target_user_id'] = None
     if 'promo_code' in data:
         updates['promo_code'] = _normalise_promo(data['promo_code'])
+    # How the bonus's affiliate list is read (see bonus_services.affiliate_rule_error).
+    # Non-nullable, so a blank keeps the current value.
+    if data.get('affiliate_rule'):
+        rule = str(data['affiliate_rule']).strip().lower()
+        if rule not in Bonus.AffiliateRule.values:
+            raise ValueError('Affiliate rule must be "include" or "exclude"')
+        updates['affiliate_rule'] = rule
     return updates
 
 
@@ -1152,45 +1375,87 @@ def revoke_user_bonus(user_bonus_id: int) -> dict:
     return {'revoked': True}
 
 
-def _serialize_banner(b: Banner) -> dict:
+# --- Home banners and promotion posters -------------------------------------
+# Both are admin-managed image cards with the same fields: an image, optional
+# link, and a layout (CARD_LAYOUTS) that either shows the image alone or splits
+# the card, image one side and heading / description / button the other.
+
+_CARD_FIELDS = {
+    'title', 'image_url', 'link_url', 'layout', 'description', 'button_text',
+    'sort_order', 'status',
+}
+
+
+def _card_layout(value) -> str:
+    """Admin-chosen card layout; blank means the original full-width image."""
+    layout = (value or 'poster').strip()
+    if layout not in CARD_LAYOUTS:
+        raise ValueError(
+            f'Unknown layout "{layout}". Use one of: {", ".join(CARD_LAYOUTS)}'
+        )
+    return layout
+
+
+def _serialize_card(c) -> dict:
     return {
-        'id': b.id,
-        'title': b.title,
-        'image_url': b.image_url,
-        'link_url': b.link_url,
-        'sort_order': b.sort_order,
-        'status': b.status,
-        'created_at': b.created_at.isoformat() if b.created_at else None,
+        'id': c.id,
+        'title': c.title,
+        'image_url': c.image_url,
+        'link_url': c.link_url,
+        'layout': c.layout or 'poster',
+        'description': c.description,
+        'button_text': c.button_text,
+        'sort_order': c.sort_order,
+        'status': c.status,
+        'created_at': c.created_at.isoformat() if c.created_at else None,
     }
+
+
+def _card_create_fields(data: dict) -> dict:
+    return {
+        'title': (data.get('title') or None),
+        'image_url': data['image_url'],
+        'link_url': (data.get('link_url') or None),
+        'layout': _card_layout(data.get('layout')),
+        'description': ((data.get('description') or '').strip() or None),
+        'button_text': ((data.get('button_text') or '').strip() or None),
+        'sort_order': int(data.get('sort_order', 0) or 0),
+        'status': data.get('status', 'draft'),
+    }
+
+
+def _card_updates(data: dict) -> dict:
+    """The PATCH body's known fields, normalised: blank optional text becomes
+    NULL, layout is validated, sort_order is an int. Fields the body leaves out
+    are untouched (the list's ↑ ↓ arrows send only sort_order)."""
+    updates = {k: v for k, v in data.items() if k in _CARD_FIELDS}
+    for key in ('description', 'button_text'):
+        if key in updates and isinstance(updates[key], str):
+            updates[key] = updates[key].strip()
+    for key in ('title', 'link_url', 'description', 'button_text'):
+        if key in updates and not updates[key]:
+            updates[key] = None
+    if 'layout' in updates:
+        updates['layout'] = _card_layout(updates['layout'])
+    if 'sort_order' in updates:
+        updates['sort_order'] = int(updates['sort_order'] or 0)
+    return updates
 
 
 def list_admin_banners() -> list[dict]:
     return [
-        _serialize_banner(b)
+        _serialize_card(b)
         for b in Banner.objects.order_by('sort_order', 'id')
     ]
 
 
 def create_banner(data: dict) -> dict:
-    banner = Banner.objects.create(
-        title=(data.get('title') or None),
-        image_url=data['image_url'],
-        link_url=(data.get('link_url') or None),
-        sort_order=int(data.get('sort_order', 0) or 0),
-        status=data.get('status', 'draft'),
-    )
+    banner = Banner.objects.create(**_card_create_fields(data))
     return {'id': banner.id}
 
 
 def update_banner(banner_id: int, data: dict) -> dict:
-    allowed = {'title', 'image_url', 'link_url', 'sort_order', 'status'}
-    updates = {k: v for k, v in data.items() if k in allowed}
-    # Normalize blank optional strings to NULL and coerce sort_order to int.
-    for key in ('title', 'link_url'):
-        if key in updates and not updates[key]:
-            updates[key] = None
-    if 'sort_order' in updates:
-        updates['sort_order'] = int(updates['sort_order'] or 0)
+    updates = _card_updates(data)
     if updates:
         Banner.objects.filter(id=banner_id).update(**updates)
     return {'updated': True}
@@ -1201,44 +1466,20 @@ def delete_banner(banner_id: int) -> dict:
     return {'deleted': True}
 
 
-def _serialize_promotion_poster(p: PromotionPoster) -> dict:
-    return {
-        'id': p.id,
-        'title': p.title,
-        'image_url': p.image_url,
-        'link_url': p.link_url,
-        'sort_order': p.sort_order,
-        'status': p.status,
-        'created_at': p.created_at.isoformat() if p.created_at else None,
-    }
-
-
 def list_admin_promotion_posters() -> list[dict]:
     return [
-        _serialize_promotion_poster(p)
+        _serialize_card(p)
         for p in PromotionPoster.objects.order_by('sort_order', 'id')
     ]
 
 
 def create_promotion_poster(data: dict) -> dict:
-    poster = PromotionPoster.objects.create(
-        title=(data.get('title') or None),
-        image_url=data['image_url'],
-        link_url=(data.get('link_url') or None),
-        sort_order=int(data.get('sort_order', 0) or 0),
-        status=data.get('status', 'draft'),
-    )
+    poster = PromotionPoster.objects.create(**_card_create_fields(data))
     return {'id': poster.id}
 
 
 def update_promotion_poster(poster_id: int, data: dict) -> dict:
-    allowed = {'title', 'image_url', 'link_url', 'sort_order', 'status'}
-    updates = {k: v for k, v in data.items() if k in allowed}
-    for key in ('title', 'link_url'):
-        if key in updates and not updates[key]:
-            updates[key] = None
-    if 'sort_order' in updates:
-        updates['sort_order'] = int(updates['sort_order'] or 0)
+    updates = _card_updates(data)
     if updates:
         PromotionPoster.objects.filter(id=poster_id).update(**updates)
     return {'updated': True}
@@ -1323,46 +1564,88 @@ def update_platform_setting(key: str, value) -> dict:
     return {'updated': True}
 
 
-def list_ai_call_logs(limit: int | None = None, offset: int = 0) -> list[dict]:
-    qs = _apply_limit(
-        AiCallLog.objects.select_related('user').order_by('-created_at'),
-        offset,
-        limit,
-    )
-    return [
-        {
-            'id': c.id,
-            'user_id': c.user_id,
-            'username': c.user.username,
-            'voice_executive_id': c.voice_executive_id,
-            'duration_seconds': c.duration_seconds,
-            'deposit_intent': c.deposit_intent,
-            'deposit_amount': float(c.deposit_amount) if c.deposit_amount else None,
-            'status': c.status,
-            'transcript': (c.transcript or '')[:200],
-            'created_at': c.created_at.isoformat(),
-        }
-        for c in qs
-    ]
+def wallet_adjustment(
+    user_id: int,
+    amount,
+    notes: str,
+    category: str,
+    admin_id: int | None = None,
+    ip: str | None = None,
+    source: str = ManualWalletAdjustment.Source.CONSOLE,
+) -> dict:
+    """Add to or deduct from one of a player's wallets by hand.
 
-
-def wallet_adjustment(user_id: int, amount: float, notes: str) -> dict:
+    ``category`` is mandatory and never defaulted. Real Money moves
+    main_balance and Bonus Money moves bonus_balance; each is booked under its
+    own ledger type and marker (see core.wallet_adjustments), so the two
+    balances and every report built on them stay apart. The admin responsible
+    is kept on a ``manual_wallet_adjustments`` row beside the ledger row.
+    """
+    category = wallet_adjustments.normalize_category(category)
+    meta = wallet_adjustments.CATEGORIES[category]
+    wallet_label = meta['label']
+    try:
+        delta = Decimal(str(amount))
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        raise ValueError('Enter a valid amount') from exc
+    if not delta.is_finite() or not delta:
+        raise ValueError('Enter an amount greater than zero')
+    if delta != delta.quantize(Decimal('0.01')):
+        raise ValueError('Amounts have at most two decimal places')
+    field = meta['field']
     with tenant_atomic():
         wallet = Wallet.objects.select_for_update().get(user_id=user_id)
-        delta = Decimal(str(amount))
-        wallet.main_balance += delta
-        wallet.save(update_fields=['main_balance', 'updated_at'])
+        before = getattr(wallet, field)
+        after = before + delta
+        if after < 0:
+            raise ValueError(
+                f'Insufficient {wallet_label} balance: {before:,.2f} available'
+            )
+        setattr(wallet, field, after)
+        wallet.save(update_fields=[field, 'updated_at'])
         # Signed on purpose: the profile's cashier tables show a credit under
         # Deposits and a debit under Withdraws, and the direction is only
         # recoverable from the amount now that it is no longer abs()'d.
-        Transaction.objects.create(
+        tx = Transaction.objects.create(
             user_id=user_id,
-            type=Transaction.TxType.ADJUSTMENT,
+            type=meta['tx_type'],
             amount=delta,
             status=Transaction.Status.COMPLETED,
-            notes=notes or f'Admin adjustment: {amount:+}',
+            payment_method=meta['marker'],
+            notes=(notes or '').strip() or f'Manual {wallet_label} adjustment: {delta:+}',
         )
-    return {'new_balance': float(wallet.main_balance)}
+        wallet_adjustments.record(
+            tx, category=category, before=before, after=after,
+            admin_id=admin_id, source=source, ip=ip,
+        )
+    try:
+        file_log_store.append(file_log_store.ADMIN_AUDIT, {
+            'admin_id': admin_id,
+            'action': 'wallet.manual_adjustment',
+            'entity_type': 'user',
+            'entity_id': user_id,
+            'before_value': {'wallet': wallet_label, 'balance': str(before)},
+            'after_value': {
+                'wallet': wallet_label,
+                'balance': str(after),
+                'amount': str(delta),
+                'transaction_id': tx.id,
+                'notes': tx.notes,
+            },
+            'ip_address': ip,
+        })
+    except Exception:  # auditing must never undo a committed adjustment
+        logger.exception('admin audit write failed for wallet adjustment %s', tx.id)
+    return {
+        'transaction_id': tx.id,
+        'category': category,
+        'category_label': wallet_label,
+        # The key the console read before the category existed.
+        'balance_type': 'bonus' if category == wallet_adjustments.BONUS_MONEY else 'main',
+        'amount': float(delta),
+        'previous_balance': float(before),
+        'new_balance': float(after),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1370,13 +1653,43 @@ def wallet_adjustment(user_id: int, amount: float, notes: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def _serialize_staff(a: User) -> dict:
+# Console users sign in with an email stored on `username`. The seeded owner
+# account keeps its short username; a value without "@" is only accepted when
+# it is that existing login left unchanged.
+_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+_LOGIN_MAX = 255
+
+
+def _role_names(staff_rows) -> dict:
+    ids = [a.staff_group_id for a in staff_rows if a.staff_group_id]
+    if not ids:
+        return {}
+    return dict(StaffGroup.objects.filter(id__in=ids).values_list('id', 'name'))
+
+
+def _serialize_staff(a: User, role_names: dict | None = None) -> dict:
+    role_name = None
+    if a.staff_group_id:
+        if role_names is not None:
+            role_name = role_names.get(a.staff_group_id)
+        else:
+            role_name = (
+                StaffGroup.objects.filter(id=a.staff_group_id)
+                .values_list('name', flat=True)
+                .first()
+            )
+        if not role_name:
+            role_name = 'Unknown role'
     return {
         'id': a.id,
         'username': a.username,
+        # The settings screen labels this Email. It is the login identity.
+        'email': a.username,
         'full_name': a.full_name,
         'phone': a.phone,
         'role': a.role,
+        'staff_group_id': a.staff_group_id,
+        'role_name': role_name,
         'account_status': a.account_status,
         'is_active': a.account_status == User.AccountStatus.ACTIVE,
         'last_login_at': a.last_login_at.isoformat() if a.last_login_at else None,
@@ -1385,10 +1698,11 @@ def _serialize_staff(a: User) -> dict:
 
 
 def list_admin_users_list() -> list[dict]:
-    return [
-        _serialize_staff(a)
-        for a in User.objects.filter(role=User.Role.ADMIN).order_by('username')
-    ]
+    staff = list(
+        User.objects.filter(role=User.Role.ADMIN).order_by('full_name', 'username')
+    )
+    names = _role_names(staff)
+    return [_serialize_staff(a, names) for a in staff]
 
 
 def _get_staff(staff_id: int) -> User:
@@ -1399,52 +1713,229 @@ def _get_staff(staff_id: int) -> User:
 
 
 def _check_role(role: str | None) -> None:
-    """A product has one kind of console account, so 'admin' is the only role."""
+    """A product has one kind of console account, so 'admin' is the only role.
+
+    What the account is allowed to do is the staff group assigned separately,
+    not this column.
+    """
     if role and role != User.Role.ADMIN:
         raise ValueError('Role must be admin')
 
 
+def _clean_status(value: str) -> str:
+    allowed = {choice.value for choice in User.AccountStatus}
+    if value not in allowed:
+        raise ValueError('Choose a valid status')
+    return value
+
+
+def _login_identity(data: dict, *, previous: str | None = None):
+    """The sign-in value from a create/edit payload.
+
+    Returns None when the caller did not send one (leave the current login).
+    Settings sends `email`. Manage Admin still sends `username`.
+    """
+    if 'email' in data:
+        login = str(data.get('email') or '').strip()
+        missing = 'Email is required'
+        email_mode = True
+    elif 'username' in data:
+        login = str(data.get('username') or '').strip()
+        missing = 'Username is required'
+        email_mode = False
+    else:
+        return None
+    if not login:
+        raise ValueError(missing)
+    unchanged_legacy = bool(
+        email_mode and previous and login == previous and '@' not in previous
+    )
+    if not unchanged_legacy and (email_mode or '@' in login):
+        if '@' not in login:
+            raise ValueError('A valid email address is required')
+        login = login.lower()
+        if not _EMAIL_RE.match(login):
+            raise ValueError('A valid email address is required')
+    if len(login) > _LOGIN_MAX:
+        raise ValueError('Email must be 255 characters or fewer')
+    return login
+
+
+def _apply_name(staff: User, data: dict, *, email_mode: bool) -> None:
+    if 'full_name' not in data and 'name' not in data:
+        return
+    raw = data.get('full_name') if 'full_name' in data else data.get('name')
+    name = str(raw or '').strip()
+    if email_mode and not name:
+        raise ValueError('Name is required')
+    staff.full_name = name or None
+
+
+def _apply_group(staff: User, data: dict) -> None:
+    """Assign the permission role. Omitted key leaves the current group."""
+    if 'staff_group_id' not in data:
+        return
+    raw = data.get('staff_group_id')
+    if raw in (None, '', 0, '0'):
+        staff.staff_group_id = None
+        return
+    try:
+        group_id = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError('Choose a role')
+    if not StaffGroup.objects.filter(id=group_id).exists():
+        raise ValueError('That role no longer exists')
+    staff.staff_group_id = group_id
+
+
+def _save_staff(staff: User) -> None:
+    try:
+        staff.save()
+    except DataError as exc:
+        # 1406 = data too long. Happens when this build expects a wider
+        # username column than the live table has.
+        code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+        if code == 1406 or 'Data too long' in str(exc):
+            raise ValueError(
+                'That email is longer than the login column allows. '
+                'Run: python manage.py ensure_staff_login_column'
+            ) from exc
+        raise
+
+
+def _taken_message(login: str) -> str:
+    if '@' in login:
+        return 'That email is already in use'
+    return 'That username is already taken'
+
+
 def create_staff(data: dict) -> dict:
     """Create an admin account. Every admin can manage the console accounts."""
-    username = (data.get('username') or '').strip()
+    email_mode = 'email' in data
+    login = _login_identity(data)
+    if not login:
+        raise ValueError('Email is required' if email_mode else 'Username is required')
     password = data.get('password') or ''
-    if not username:
-        raise ValueError('Username is required')
     if len(password) < 8:
         raise ValueError('Password must be at least 8 characters')
     _check_role(data.get('role'))
-    if User.objects.filter(username=username).exists():
-        raise ValueError('That username is already taken')
-    staff = User.objects.create(
-        username=username,
-        full_name=(data.get('full_name') or '').strip() or None,
+    if User.objects.filter(username__iexact=login).exists():
+        raise ValueError(_taken_message(login))
+    status = User.AccountStatus.ACTIVE
+    if data.get('account_status'):
+        status = _clean_status(data['account_status'])
+    staff = User(
+        username=login,
         role=User.Role.ADMIN,
-        account_status=User.AccountStatus.ACTIVE,
+        account_status=status,
         password_hash=hash_password(password),
     )
+    _apply_name(staff, data, email_mode=email_mode)
+    _apply_group(staff, data)
+    _save_staff(staff)
     return _serialize_staff(staff)
 
 
 def update_staff(staff_id: int, data: dict, actor_id: int) -> dict:
-    """Change an admin's status/details, or reset their password."""
+    """Change an admin's status, role, email, or password."""
     staff = _get_staff(staff_id)
 
     _check_role(data.get('role'))
     if 'account_status' in data and data['account_status']:
-        if staff.id == actor_id and data['account_status'] != User.AccountStatus.ACTIVE:
+        status = _clean_status(data['account_status'])
+        if staff.id == actor_id and status != User.AccountStatus.ACTIVE:
             raise ValueError('You cannot deactivate your own account')
-        staff.account_status = data['account_status']
-    for field in ('full_name',):
-        if field in data:
-            setattr(staff, field, (data[field] or '').strip() or None)
-    if data.get('password'):
+        staff.account_status = status
+    login = _login_identity(data, previous=staff.username)
+    if login is not None and login != staff.username:
+        if User.objects.filter(username__iexact=login).exclude(id=staff.id).exists():
+            raise ValueError(_taken_message(login))
+        staff.username = login
+    _apply_name(staff, data, email_mode='email' in data)
+    _apply_group(staff, data)
+    password_changed = bool(data.get('password'))
+    if password_changed:
         if len(data['password']) < 8:
             raise ValueError('Password must be at least 8 characters')
         staff.password_hash = hash_password(data['password'])
 
     _assert_admin_remains(staff)
-    staff.save()
-    return _serialize_staff(staff)
+    _assert_actor_keeps_access(staff, actor_id)
+    token = None
+    with tenant_atomic():
+        _save_staff(staff)
+        if password_changed:
+            # A new password signs the account out of every device. Someone
+            # changing their own stays signed in here: the console swaps in
+            # this token for the one that just stopped working.
+            if _is_actor(staff, actor_id):
+                token = start_admin_session(staff)
+            else:
+                end_admin_sessions(staff)
+    result = _serialize_staff(staff)
+    if token:
+        result['token'] = token
+    return result
+
+
+def _is_actor(staff: User, actor_id) -> bool:
+    try:
+        return int(actor_id) == staff.id
+    except (TypeError, ValueError):
+        return False
+
+
+def _assert_actor_keeps_access(staff: User, actor_id: int) -> None:
+    """The person saving must not take Users & Roles away from themselves."""
+    if not _is_actor(staff, actor_id) or not staff.staff_group_id:
+        return
+    keeps = StaffGroupPermission.objects.filter(
+        group_id=staff.staff_group_id, module='access', permission='view',
+    ).exists()
+    if not keeps:
+        raise ValueError('Keep Users & Roles on your own role, or choose Full access')
+
+
+def access_for_admin(admin_id) -> dict:
+    """What the signed-in console account is allowed to open.
+
+    No role means full access — that is the seeded owner, and any account
+    created before roles existed. An inactive role grants nothing.
+
+    Always read from live: console staff and roles only exist there, including
+    while the console is working in the Demo section's database.
+    """
+    staff = User.objects.using(LIVE_DB_ALIAS).filter(id=admin_id, role=User.Role.ADMIN).first()
+    if not staff or not staff.staff_group_id:
+        return {'unrestricted': True, 'role': None, 'permissions': []}
+    group = StaffGroup.objects.using(LIVE_DB_ALIAS).filter(id=staff.staff_group_id).first()
+    if not group or not group.is_active:
+        return {
+            'unrestricted': False,
+            'role': group.name if group else None,
+            'permissions': [],
+        }
+    return {
+        'unrestricted': False,
+        'role': group.name,
+        'permissions': [
+            {'module': p.module, 'permission': p.permission}
+            for p in StaffGroupPermission.objects.using(LIVE_DB_ALIAS).filter(group_id=group.id)
+        ],
+    }
+
+
+def admin_has_grant(admin_id, module: str, permission: str) -> bool:
+    """Whether the console account may do ``permission`` on ``module``.
+
+    Same rules as :func:`access_for_admin`: no role is full access, an
+    inactive role grants nothing.
+    """
+    access = access_for_admin(admin_id)
+    return access['unrestricted'] or any(
+        p['module'] == module and p['permission'] == permission
+        for p in access['permissions']
+    )
 
 
 def delete_staff(staff_id: int, actor_id: int) -> dict:
@@ -1473,37 +1964,66 @@ def _assert_admin_remains(staff: User) -> None:
 
 def get_dashboard_charts(days: int = 7) -> dict:
     """Time-series + breakdowns to power the dashboard visualisations."""
-    today = timezone.now().date()
+    today = timezone.localdate()
+    first_day = today - timedelta(days=days - 1)
+    # The window as datetimes, so the database can range-scan the indexed
+    # column. One grouped query per figure for the whole window, rather than
+    # four DATE(column) = day scans for every day.
+    tz = timezone.get_current_timezone()
+    window = (
+        timezone.make_aware(datetime.combine(first_day, time.min), tz),
+        timezone.make_aware(datetime.combine(today + timedelta(days=1), time.min), tz),
+    )
+
+    def completed_per_day(kind):
+        return {
+            row['day']: row['total']
+            for row in (
+                Transaction.objects.filter(
+                    created_at__gte=window[0],
+                    created_at__lt=window[1],
+                    type=kind,
+                    status=Transaction.Status.COMPLETED,
+                )
+                .annotate(day=TruncDate('created_at'))
+                .values('day')
+                .annotate(total=Sum('amount'))
+                .order_by()
+            )
+        }
+
+    def players_per_day(column):
+        return {
+            row['day']: row['n']
+            for row in (
+                User.objects.filter(
+                    role=User.Role.USER,
+                    **player_scope(),
+                    **{f'{column}__gte': window[0], f'{column}__lt': window[1]},
+                )
+                .annotate(day=TruncDate(column))
+                .values('day')
+                .annotate(n=Count('id'))
+                .order_by()
+            )
+        }
+
+    deposits = completed_per_day(Transaction.TxType.DEPOSIT)
+    withdrawals = completed_per_day(Transaction.TxType.WITHDRAWAL)
+    signups = players_per_day('created_at')
+    # Players seen that day, keyed off their last login timestamp.
+    active_players = players_per_day('last_login_at')
+
     series = []
     for offset in range(days - 1, -1, -1):
         day = today - timedelta(days=offset)
-        day_txs = Transaction.objects.filter(created_at__date=day)
-        deposits = day_txs.filter(
-            type=Transaction.TxType.DEPOSIT,
-            status=Transaction.Status.COMPLETED,
-        ).aggregate(total=Sum('amount'))['total'] or 0
-        withdrawals = day_txs.filter(
-            type=Transaction.TxType.WITHDRAWAL,
-            status=Transaction.Status.COMPLETED,
-        ).aggregate(total=Sum('amount'))['total'] or 0
-        signups = User.objects.filter(
-            role=User.Role.USER,
-            usersetting__is_demo=False,
-            created_at__date=day,
-        ).count()
-        # Players seen that day, keyed off their last login timestamp.
-        active_players = User.objects.filter(
-            role=User.Role.USER,
-            usersetting__is_demo=False,
-            last_login_at__date=day,
-        ).count()
         series.append({
             'date': day.isoformat(),
             'label': day.strftime('%a'),
-            'deposits': float(deposits),
-            'withdrawals': float(withdrawals),
-            'signups': signups,
-            'activePlayers': active_players,
+            'deposits': float(deposits.get(day) or 0),
+            'withdrawals': float(withdrawals.get(day) or 0),
+            'signups': signups.get(day, 0),
+            'activePlayers': active_players.get(day, 0),
         })
 
     # Bet volume by category comes from the real wager rounds (GameRound), not
@@ -1524,7 +2044,7 @@ def get_dashboard_charts(days: int = 7) -> dict:
     ]
 
     status_rows = (
-        User.objects.filter(role=User.Role.USER, usersetting__is_demo=False)
+        User.objects.filter(role=User.Role.USER, **player_scope())
         .values('account_status')
         .annotate(count=Count('id'))
     )
@@ -1577,11 +2097,12 @@ def list_bet_history(
     date_from=None,
     date_to=None,
     search: str | None = None,
+    game_type: str | None = None,
 ) -> dict:
     """Every player's play sessions, with the same pending-aware result the
     player sees. Launch-only sessions are excluded — they are not bets."""
     qs = GameSessionRepository.admin_queryset(
-        user_id, status, game_uid, date_from, date_to, search
+        user_id, status, game_uid, date_from, date_to, search, game_type
     )
     total = qs.count()
     sessions = GameSessionRepository.page(qs, limit, offset)
@@ -1592,6 +2113,11 @@ def list_bet_history(
     # Legacy split rounds are shown paired in the drill-down, so the Rounds
     # column has to count wagers rather than callbacks to match.
     double_counted = GameSessionRepository.payout_only_counts(session_ids)
+    # Each player's current playable balance, one query for the page.
+    wallets = {
+        w.user_id: w
+        for w in Wallet.objects.filter(user_id__in={s.user_id for s in sessions})
+    }
     records = []
     for s in sessions:
         row = game_services.serialize_session(s, first_balances.get(s.id))
@@ -1601,6 +2127,11 @@ def list_bet_history(
         row['user_id'] = s.user_id
         row['username'] = s.user.username
         row['full_name'] = s.user.full_name
+        row['phone'] = s.user.phone
+        wallet = wallets.get(s.user_id)
+        row['wallet_balance'] = (
+            float(WalletRepository.playable(wallet)) if wallet else None
+        )
         records.append(row)
 
     # Summarise the SAME filtered set, so the headline figures describe the
@@ -1682,7 +2213,43 @@ def get_bet_history_rounds(session_uid: str) -> dict:
     ).first()
     if not session:
         raise ValueError('Session not found')
-    rounds = GameRoundRepository.list_for_session(session.id, limit=None)
+    raw_rounds = GameRoundRepository.list_for_session(session.id, limit=None)
+    # Match, selection and odds live on the stake callback, not on the round.
+    # The settlement report in bet history reads them from here.
+    payload_by_serial, _remarks = _callback_maps_for_rounds(raw_rounds)
+    rounds = []
+    for r in raw_rounds:
+        stake_serial = r.stake_serial or r.serial_number
+        row = game_services.serialize_round(
+            r, provider_bet_id(payload_by_serial.get(stake_serial))
+        )
+        detail = _aggregator_sports_detail(payload_by_serial.get(stake_serial))
+        runs = detail.get('runs') if detail.get('runs') is not None else detail.get('line')
+        if r.settle_status == GameRound.SettleStatus.PENDING:
+            status = 'pending'
+        elif r.win_amount > r.bet_amount:
+            status = 'won'
+        elif r.win_amount < r.bet_amount:
+            status = 'lost'
+        else:
+            status = 'settled'
+        row.update({
+            'selection_name': detail.get('selection_name') or (f"Runs: {runs}" if runs is not None else None),
+            'line': runs,
+            'runs': runs,
+            'event_name': detail.get('event_name'),
+            'event_key': detail.get('event_key'),
+            'sport': detail.get('sport'),
+            'home': detail.get('home'),
+            'away': detail.get('away'),
+            'league': detail.get('league'),
+            'market_name': detail.get('market_name'),
+            'odds': detail.get('odds'),
+            'side': detail.get('side'),
+            'placed_at': detail.get('placed_at'),
+            'winner': _aggregator_winner(status, detail, row.get('game_name')),
+        })
+        rounds.append(row)
     first_balance = GameSessionRepository.first_balances([session.id]).get(session.id)
     detail = game_services.serialize_session(session, first_balance)
     extra = GameSessionRepository.payout_only_counts([session.id]).get(session.id, 0)
@@ -1690,12 +2257,49 @@ def get_bet_history_rounds(session_uid: str) -> dict:
         detail['rounds'] = max(0, detail['rounds'] - extra)
     detail['user_id'] = session.user_id
     detail['username'] = session.user.username
-    return {
-        'session': detail,
-        'rounds': _pair_legacy_split_rounds(
-            [game_services.serialize_round(r) for r in rounds]
-        ),
+    detail['full_name'] = session.user.full_name
+    detail['phone'] = session.user.phone
+    # What the player holds now, so a manual result can preview where it
+    # leaves the wallet. Changes land on the real balance.
+    wallet = WalletRepository.get(session.user_id)
+    detail['wallet_balance'] = float(WalletRepository.playable(wallet))
+    detail['main_balance'] = float(wallet.main_balance) if wallet else None
+
+    # A result can be set by hand on any stake, except one whose payout sits on
+    # a separate legacy row (the same rule set_round_result enforces).
+    split_payouts = {
+        r['game_round'] for r in rounds
+        if r['game_round'] and r['bet_amount'] <= 0 and r['win_amount'] > 0
     }
+    paired = _pair_legacy_split_rounds(rounds)
+    for r in paired:
+        r['editable'] = r['bet_amount'] > 0 and r['game_round'] not in split_payouts
+    return {'session': detail, 'rounds': paired}
+
+
+def set_round_result(round_id: int, body: dict, admin_id) -> dict:
+    """Set one round's result by hand from the bet-history drill-down.
+
+    Returns the session's refreshed drill-down, plus what the change did to the
+    player's wallet, so the console can redraw without a second request.
+    """
+    request = ManualResultRequest.parse(body)
+    admin = (
+        User.objects.filter(id=admin_id).values_list('username', flat=True).first()
+        or f'admin #{admin_id}'
+    )
+    outcome = game_services.set_round_result(round_id, request, admin=admin)
+    payload = (
+        get_bet_history_rounds(outcome['session_uid'])
+        if outcome['session_uid']
+        else {'session': None, 'rounds': [outcome['round']]}
+    )
+    payload['applied'] = {
+        'round_id': round_id,
+        'wallet_change': outcome['wallet_change'],
+        'balance': outcome['balance'],
+    }
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -1704,10 +2308,6 @@ def get_bet_history_rounds(session_uid: str) -> dict:
 
 def _d(value) -> str:
     return fmt_when(value) if value else ''
-
-
-def _d_ist(value) -> str:
-    return fmt_when_ist(value) if value else ''
 
 
 def resolve_player_ids(term: str) -> list[int]:
@@ -1763,32 +2363,110 @@ def _apply_member_filter(qs, member_id, field='user_id'):
 
 
 class _PlayerIpLookup:
-    """Most recent known IP per player, resolved lazily and memoised per export.
+    """Most recent known IP per player, loaded once per export.
 
     Only sign-up and sign-in capture an address (``users.signup_ip`` and
-    ``login_history``); money and play rows carry none of their own. So the
+    ``login_history.log``); money and play rows carry none of their own. So the
     IP column on every report is the player's latest login IP, falling back
     to the sign-up IP for a player who has not signed in since tracking
-    began. One query per distinct player rather than per row keeps this cheap
-    on the large round exports.
+    began. One pass over the cached JSON-lines records keeps large exports from
+    rescanning the file for every player.
     """
 
     def __init__(self):
-        self._cache: dict = {}
+        self._latest: dict | None = None
+
+    def _load(self):
+        latest = {}
+        for row in file_log_store.records(
+            file_log_store.LOGIN_HISTORY, newest_first=True,
+        ):
+            user_id = row.get('user_id')
+            if user_id is not None and row.get('ip_address') and user_id not in latest:
+                latest[user_id] = row.get('ip_address')
+        self._latest = latest
 
     def __call__(self, user_id, signup_ip=None) -> str:
         if user_id is None:
             return ''
-        if user_id not in self._cache:
-            self._cache[user_id] = (
-                LoginHistory.objects.filter(user_id=user_id)
-                .exclude(ip_address__isnull=True)
-                .exclude(ip_address='')
-                .order_by('-created_at')
-                .values_list('ip_address', flat=True)
-                .first()
-            ) or ''
-        return self._cache[user_id] or (signup_ip or '')
+        if self._latest is None:
+            self._load()
+        return self._latest.get(user_id) or (signup_ip or '')
+
+
+# Every report leads with the columns of the console page it mirrors, in that
+# page's order and under its labels, so the download reads like the screen. A
+# cell the page stacks two values in (name over username, game over category)
+# becomes two columns, since a spreadsheet wants one value per cell. Columns
+# only the report carries (ids, IP) follow after. Every time is IST, the zone
+# the database stores (settings.TIME_ZONE), so each needs only one column.
+
+def _shown(value) -> str:
+    """An enum value the way the console prints it: bet_settlement -> Bet Settlement."""
+    return str(value).replace('_', ' ').title() if value else ''
+
+
+def _result_cells(pending: bool, profit_loss) -> tuple:
+    """A console Result column as two cells: the player's signed P/L, then
+    Win / Loss / Pending. The amount stays blank while pending, as the page
+    shows no figure there, so summing the column counts settled play only."""
+    if pending:
+        return '', 'Pending'
+    if profit_loss is None:
+        return '', ''
+    return profit_loss, 'Win' if profit_loss >= 0 else 'Loss'
+
+
+def _transaction_result(row: dict) -> tuple:
+    """The Transactions page's Result column, worked out the way the page does.
+
+    Only a bet settlement (or a row noted "win" / "loss") has one. The round's
+    own P/L wins when the settlement names its round; otherwise it is pieced
+    together from the stake and the settled amount.
+    """
+    note = (row.get('notes') or '').strip().lower()
+    if row['type'] != Transaction.TxType.BET_SETTLEMENT and note not in ('win', 'loss'):
+        return '', ''
+    pl = row.get('profit_loss')
+    bet, win, amount = row.get('bet_amount'), row.get('win_amount'), row.get('amount')
+    if pl is None:
+        if win is not None and bet is not None:
+            pl = win - bet
+        elif bet is not None and amount is not None:
+            if note == 'win':
+                pl = amount - bet if amount > bet else amount
+            else:
+                pl = -bet
+        elif amount is not None:
+            pl = amount if note == 'win' else -amount
+    elif note == 'loss' and pl > 0:
+        pl = -pl
+    if pl is None:
+        return '', ''
+    won = note != 'loss' and (note == 'win' or pl >= 0)
+    return (abs(pl) if won else -abs(pl)), ('Win' if won else 'Loss')
+
+
+def _runs_cell(runs):
+    """A sports stake's runs line as one cell: a number where it is one, the
+    lines joined when a multi-bet slip carries several, blank when none."""
+    if runs is None or runs == '':
+        return ''
+    if isinstance(runs, (list, tuple)):
+        return ', '.join(str(r) for r in runs)
+    return _as_float(runs, str(runs))
+
+
+def _parse_when(value):
+    """A provider's timestamp string as a datetime, or None if it won't parse."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        return None
 
 
 def _report_users(date_from, date_to, member_id=None):
@@ -1802,74 +2480,282 @@ def _report_users(date_from, date_to, member_id=None):
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'Username', 'Full name', 'Phone', 'Status',
-        'Real balance', 'Bonus balance', 'Registered', 'Registered (ITZ)',
-        'Last login', 'Last login (ITZ)', 'Signup IP', 'Last login IP',
+        # Users page
+        'Full name', 'Username', 'Mobile', 'Affiliate', 'Affiliate code',
+        'Balance', 'Deposits', 'Bonus', 'W/D', 'Bet', 'Win', 'Loss',
+        'Aff. earn', 'Casino', 'Cas. P/L', 'Sports', 'Sp. P/L',
+        'Created', 'IP',
+        # Report only
+        'ID', 'Status', 'Bonus balance', 'Last login', 'Last login IP',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
-        for u in qs.iterator():
-            wallet = getattr(u, 'wallet', None)
-            prefs = getattr(u, 'usersetting', None)
-            yield [
-                u.id, u.username, u.full_name, u.phone,
-                u.account_status,
-                float(wallet.main_balance) if wallet else 0,
-                float(wallet.bonus_balance) if wallet else 0,
-                _d(u.created_at), _d_ist(u.created_at),
-                _d(u.last_login_at), _d_ist(u.last_login_at),
-                u.signup_ip or '', ip_for(u.id, u.signup_ip),
-            ]
+        # The page's own row builder, a chunk at a time — it totals deposits,
+        # bets and P/L with one aggregate query per source for the users it is
+        # handed, so the figures here are the ones on screen.
+        for chunk in _iter_query_chunks(qs, 500):
+            for u, p in zip(chunk, player_list_rows(chunk)):
+                yield [
+                    u.full_name, u.username, u.phone,
+                    p['affiliate_name'] or p['agent_name'] or '',
+                    (p['affiliate_code'] or '') if p['affiliate_name'] else '',
+                    p['main_balance'], p['deposits'], p['bonus_given'],
+                    p['withdrawals'], p['total_bet'], p['winning'], p['loss'],
+                    p['affiliate_earning'], p['casino_bet'], p['casino_pl'],
+                    p['sports_bet'], p['sports_pl'],
+                    _d(u.created_at), u.signup_ip or '',
+                    u.id, _shown(u.account_status), p['bonus_balance'],
+                    _d(u.last_login_at), ip_for(u.id, u.signup_ip),
+                ]
 
     return header, rows()
 
 
-def _report_transactions(date_from, date_to, tx_type=None, member_id=None):
+def _report_transactions(date_from, date_to, member_id=None):
     qs = Transaction.objects.select_related('user').order_by('-created_at')
-    # The Deposits and Withdrawals downloads follow the cashier console: a
-    # manual wallet adjustment moves real balance and is filed with that list,
-    # split by the sign of the amount (credit with deposits, debit with
-    # withdrawals). Filtering on type alone dropped those rows, so a credit
-    # that shows on the Deposits page was missing from the Excel.
-    cashier = tx_type in (
-        Transaction.TxType.DEPOSIT, Transaction.TxType.WITHDRAWAL,
-    )
-    if cashier:
-        qs = qs.filter(_cashier_type_filter(tx_type))
-    elif tx_type:
-        qs = qs.filter(type=tx_type)
     qs = _apply_member_filter(qs, member_id)
     if date_from:
         qs = qs.filter(created_at__date__gte=date_from)
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'User ID', 'Username', 'Full name', 'IP address', 'Type', 'Amount',
-        'Currency', 'Status', 'Method', 'Reference', 'Notes', 'Created',
-        'Created (ITZ)',
+        # Transactions page
+        'Full name', 'Username', 'Bet Id', 'Provider', 'Game Name',
+        'Category', 'Type', 'Adjustment Wallet', 'Adjusted by', 'Balance Before',
+        'Bet Amount', 'Balance After', 'Result', 'Outcome', 'Description', 'Status',
+        'Created', 'Settled',
+        # Report only
+        'ID', 'User ID', 'IP address', 'Amount', 'Currency', 'Method',
+        'Reference',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
-        for t in qs.iterator():
-            # Adjustments are stored signed. On a cashier export the amount is
-            # the magnitude, matching the Deposits / Withdrawals pages. The
-            # full transactions export keeps the sign.
-            amount = abs(t.amount) if cashier else t.amount
+        for chunk in _iter_query_chunks(qs, 500):
+            # Game, stake and balances behind the chunk's settlements in one
+            # query — the lookup that fills those columns on the page.
+            games = _transaction_games(chunk)
+            admins = wallet_adjustments.adjusted_by(
+                t.id for t in chunk if wallet_adjustments.category_of(t)
+            )
+            for t in chunk:
+                row = _serialize_transaction(t, games=games)
+                result, outcome = _transaction_result(row)
+                admin = admins.get(t.id)
+                adjusted_by = ''
+                if row['adjustment_category']:
+                    adjusted_by = admin['label'] if admin else wallet_adjustments.NOT_RECORDED
+                yield [
+                    # The page shows the sportsbook's bet id, else the reference.
+                    t.user.full_name, t.user.username,
+                    row['bet_id'] or t.reference_number or '',
+                    row['game_provider'] or '', row['game_name'] or '',
+                    _shown(row['game_category']), _ledger_type_shown(t),
+                    row['adjustment_category_label'] or '', adjusted_by,
+                    row['balance_before'],
+                    # The page falls back to the amount when there is no stake.
+                    row['bet_amount'] if row['bet_amount'] is not None else row['amount'],
+                    row['balance_after'], result, outcome,
+                    (t.notes or '').replace('\n', ' '), _shown(t.status),
+                    _d(t.created_at), _d(t.updated_at),
+                    t.id, t.user_id, ip_for(t.user_id, t.user.signup_ip),
+                    float(t.amount), t.currency, wallet_adjustments.method_label(t),
+                    t.reference_number or '',
+                ]
+
+    return header, rows()
+
+
+def _ledger_type_shown(t: Transaction) -> str:
+    """A Type cell. A manual adjustment reads as one whichever wallet it moved;
+    its wallet has a column of its own."""
+    if wallet_adjustments.category_of(t):
+        return 'Manual Adjustment'
+    return _shown(t.type)
+
+
+def _report_manual_adjustments(date_from, date_to, member_id=None):
+    """Every manual wallet adjustment, Real Money and Bonus Money apart.
+
+    For reconciliation against the wallets: a Real Money row moved
+    main_balance and a Bonus Money row bonus_balance, never both. The two
+    signed amount columns let each wallet be summed on its own.
+    """
+    qs = _report_window(
+        Transaction.objects.select_related('user').filter(wallet_adjustments.manual_q()),
+        date_from, date_to, member_id,
+    ).order_by('-created_at')
+    header = [
+        'Created', 'Transaction ID', 'User ID', 'Full name', 'Username',
+        'Adjustment type', 'Wallet', 'Direction', 'Amount', 'Real Money',
+        'Bonus Money', 'Adjusted by', 'Balance before', 'Balance after',
+        'Currency', 'Status', 'Reason',
+    ]
+
+    def rows():
+        for chunk in _iter_query_chunks(qs, 500):
+            records = wallet_adjustments.adjusted_by(t.id for t in chunk)
+            for t in chunk:
+                category = wallet_adjustments.category_of(t)
+                amount = float(t.amount)
+                real = category == wallet_adjustments.REAL_MONEY
+                rec = records.get(t.id) or {}
+                yield [
+                    _d(t.created_at), t.id, t.user_id,
+                    t.user.full_name or '', t.user.username or '',
+                    wallet_adjustments.KIND_LABELS[wallet_adjustments.kind_of(t)],
+                    wallet_adjustments.label(category),
+                    'Credit' if amount >= 0 else 'Debit', amount,
+                    amount if real else '', '' if real else amount,
+                    rec.get('label') or wallet_adjustments.NOT_RECORDED,
+                    _as_report_money(rec.get('balance_before')),
+                    _as_report_money(rec.get('balance_after')),
+                    t.currency, _shown(t.status),
+                    (t.notes or '').replace('\n', ' '),
+                ]
+
+    return header, rows()
+
+
+def _as_report_money(value):
+    return float(value) if value is not None else ''
+
+
+def _report_window(qs, date_from, date_to, member_id=None):
+    """A report's player and created-date filters, the same on every sheet."""
+    qs = _apply_member_filter(qs, member_id)
+    if date_from:
+        qs = qs.filter(created_at__date__gte=date_from)
+    if date_to:
+        qs = qs.filter(created_at__date__lte=date_to)
+    return qs
+
+
+def _deposit_totals_sheet(date_from, date_to, member_id=None, *, payments=True):
+    """The Totals sheet: payment deposits and manual adjustments, never mixed.
+
+    Payment deposits are totalled by review status; each manual kind is
+    totalled on its own (always completed), then the net change per wallet.
+    Deductions are negative.
+    """
+    header = ['Group', 'Category', 'Status', 'Count', 'Amount']
+    base = _report_window(Transaction.objects.all(), date_from, date_to, member_id)
+
+    def rows():
+        if payments:
+            by_status = {
+                row['status']: row
+                for row in base.filter(type=Transaction.TxType.DEPOSIT)
+                .values('status').annotate(n=Count('id'), amount=Sum('amount'))
+            }
+            for tab, statuses in CASHIER_TABS.items():
+                yield [
+                    'Payment deposits', wallet_adjustments.KIND_LABELS['deposit'],
+                    tab.title(),
+                    sum(by_status.get(s, {}).get('n', 0) for s in statuses),
+                    float(sum((by_status.get(s, {}).get('amount') or Decimal('0'))
+                              for s in statuses)),
+                ]
+        manual = _manual_adjustment_totals(base)
+        for kind in wallet_adjustments.MANUAL_KINDS:
+            yield ['Manual adjustments', manual[kind]['label'], 'Completed',
+                   manual[kind]['count'], manual[kind]['amount']]
+        for category, meta in wallet_adjustments.CATEGORIES.items():
             yield [
-                t.id, t.user_id, t.user.username, t.user.full_name,
-                ip_for(t.user_id, t.user.signup_ip), t.type, float(amount),
-                t.currency, t.status, t.payment_method, t.reference_number,
+                'Manual adjustments', f'Net {meta["label"]} change', 'Completed',
+                manual[f'{category}_addition']['count']
+                + manual[f'{category}_deduction']['count'],
+                manual['net'][category],
+            ]
+
+    return header, rows()
+
+
+# How the Withdrawals page labels a payout method.
+WITHDRAWAL_METHOD_LABELS = {
+    'bank_transfer': 'Bank Transfer',
+    'upi': 'UPI',
+    'crypto': 'Crypto',
+}
+
+
+def _report_cashier(date_from, date_to, tx_type, member_id=None):
+    """The Deposits or Withdrawals page as a download.
+
+    Deposits hold payment deposits and every manual wallet adjustment, with a
+    Category column telling the five kinds apart and the admin behind each
+    adjustment; a deduction's amount is negative. The xlsx adds a Totals sheet
+    (see _deposit_totals_sheet) so payment and manual totals are never summed
+    together. Withdrawals hold payout requests only.
+    """
+    qs = _report_window(
+        Transaction.objects.select_related('user').filter(_cashier_type_filter(tx_type)),
+        date_from, date_to, member_id,
+    ).order_by('-created_at')
+    ip_for = _PlayerIpLookup()
+
+    if tx_type == Transaction.TxType.DEPOSIT:
+        header = [
+            # Deposits page
+            'Created', 'Settled', 'Transaction ID', 'Full name', 'Username',
+            'Category', 'Amount', 'Method', 'UTR', 'Proof', 'Status', 'Reason',
+            'Adjusted by',
+            # Report only
+            'User ID', 'IP address', 'Currency',
+        ]
+
+        def deposit_rows():
+            for chunk in _iter_query_chunks(qs, 500):
+                admins = wallet_adjustments.adjusted_by(t.id for t in chunk)
+                for t in chunk:
+                    kind = wallet_adjustments.kind_of(t)
+                    manual = kind != wallet_adjustments.REGULAR_DEPOSIT
+                    admin = admins.get(t.id)
+                    yield [
+                        _d(t.created_at), _d(t.updated_at), t.id,
+                        t.user.full_name or t.user.username, t.user.username,
+                        wallet_adjustments.KIND_LABELS[kind],
+                        # Signed: a manual deduction reads negative.
+                        float(t.amount), wallet_adjustments.method_label(t),
+                        t.reference_number or '', t.payment_proof_url or '',
+                        _shown(t.status), (t.notes or '').replace('\n', ' '),
+                        (admin['label'] if admin else wallet_adjustments.NOT_RECORDED)
+                        if manual else '',
+                        t.user_id, ip_for(t.user_id, t.user.signup_ip), t.currency,
+                    ]
+
+        return header, deposit_rows()
+
+    header = [
+        # Withdrawals page: where the money is to be paid.
+        'Created', 'Settled', 'Full name',
+        'Username', 'Amount', 'Method', 'Payout details',
+        'Status', 'Reason',
+        # Report only
+        'ID', 'User ID', 'IP address', 'Type', 'Currency',
+    ]
+
+    def rows():
+        for t in qs.iterator():
+            method = t.payment_method or ''
+            yield [
+                _d(t.created_at), _d(t.updated_at),
+                t.user.full_name or t.user.username, t.user.username,
+                float(abs(t.amount)), WITHDRAWAL_METHOD_LABELS.get(method, method),
+                t.reference_number or '', _shown(t.status),
                 (t.notes or '').replace('\n', ' '),
-                _d(t.created_at), _d_ist(t.created_at),
+                t.id, t.user_id, ip_for(t.user_id, t.user.signup_ip),
+                _shown(t.type), t.currency,
             ]
 
     return header, rows()
 
 
 def _report_bet_history(date_from, date_to, member_id=None):
-    qs = GameSession.objects.select_related('user', 'game').filter(
+    qs = GameSession.objects.select_related(
+        'user', 'game', 'game__provider', 'game__category_ref',
+    ).filter(
         Q(rounds_count__gt=0) | Q(total_bet__gt=0)
     ).order_by('-updated_at')
     qs = _apply_member_filter(qs, member_id)
@@ -1878,26 +2764,79 @@ def _report_bet_history(date_from, date_to, member_id=None):
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'Session', 'User ID', 'Username', 'IP address', 'Game', 'Category',
-        'Rounds', 'Pending', 'Staked', 'Won', 'P&L', 'Result', 'Started',
-        'Started (ITZ)', 'Last played', 'Last played (ITZ)',
+        # Bet History page
+        'Full name', 'Username', 'Phone', 'Current Balance', 'Game', 'Type',
+        'Category', 'Rounds', 'Open rounds', 'Balance Before', 'Bet Amount',
+        'Balance After', 'Result', 'Outcome', 'Date',
+        # Report only
+        'Session', 'User ID', 'IP address', 'Provider', 'Won',
+        'Started',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
-        for s in qs.iterator():
-            data = game_services.serialize_session(s)
-            yield [
-                s.session_uid, s.user_id, s.user.username,
-                ip_for(s.user_id, s.user.signup_ip), s.game_name,
-                s.game.category if s.game else '', s.rounds_count,
-                s.pending_rounds, float(s.total_bet), float(s.total_win),
-                float(s.profit_loss), data['result'],
-                _d(s.created_at), _d_ist(s.created_at),
-                _d(s.last_played_at), _d_ist(s.last_played_at),
-            ]
+        for chunk in _iter_query_chunks(qs, 500):
+            # What the page looks up per page, here per chunk: each session's
+            # opening balance, the legacy payout rows its Rounds count leaves
+            # out, and every player's wallet as it stands now.
+            ids = [s.id for s in chunk]
+            first_balances = GameSessionRepository.first_balances(ids)
+            double_counted = GameSessionRepository.payout_only_counts(ids)
+            wallets = {
+                w.user_id: w
+                for w in Wallet.objects.filter(user_id__in={s.user_id for s in chunk})
+            }
+            for s in chunk:
+                data = game_services.serialize_session(s, first_balances.get(s.id))
+                wallet = wallets.get(s.user_id)
+                provider = s.game.provider if s.game_id and s.game.provider_id else None
+                result, outcome = _result_cells(
+                    data['result'] == 'pending', data['profit_loss'],
+                )
+                played = s.last_played_at or s.created_at
+                yield [
+                    s.user.full_name, s.user.username, s.user.phone,
+                    float(WalletRepository.playable(wallet)) if wallet else None,
+                    s.game_name or '', 'Sports' if data['is_sports'] else 'Casino',
+                    _shown(data['category']),
+                    max(0, data['rounds'] - double_counted.get(s.id, 0)),
+                    data['pending_rounds'], data['first_balance'],
+                    data['total_bet'], data['last_balance'], result, outcome,
+                    _d(played),
+                    s.session_uid, s.user_id, ip_for(s.user_id, s.user.signup_ip),
+                    provider.name if provider else '', data['total_win'],
+                    _d(s.created_at),
+                ]
 
     return header, rows()
+
+
+# The Bet History round drill-down's columns, in its order, with the player in
+# front — the drill-down sits under one player's session, these reports span
+# every player.
+ROUND_VIEW_HEADER = [
+    'Full name', 'Username', 'Bet Id', 'Game', 'Provider',
+    'Category', 'Balance before', 'Bet amount', 'Balance after', 'Result',
+    'Outcome', 'Created', 'Settled',
+]
+
+
+def _round_view_cells(r: GameRound, bet_id: str | None = None) -> list:
+    """One round under ROUND_VIEW_HEADER, from the drill-down's own serializer.
+
+    ``bet_id`` is the sportsbook's id for the bet (game_services.stake_bet_ids);
+    without one the round's reference stands in, as on the page.
+    """
+    data = game_services.serialize_round(r, bet_id)
+    result, outcome = _result_cells(data['result'] == 'pending', data['profit_loss'])
+    return [
+        r.user.full_name, r.user.username,
+        bet_id or r.serial_number or r.game_round or '',
+        data['game_name'] or '', data['provider'] or '', _shown(data['category']),
+        data['balance_before'], data['bet_amount'], data['balance_after'],
+        result, outcome,
+        _d(r.created_at), _d(r.settled_at),
+    ]
 
 
 def _report_rounds(date_from, date_to, member_id=None):
@@ -1910,25 +2849,102 @@ def _report_rounds(date_from, date_to, member_id=None):
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'Serial', 'Round', 'User ID', 'Username', 'IP address', 'Game',
-        'Bet', 'Win', 'P&L', 'Balance after', 'Settlement', 'Created',
-        'Created (ITZ)',
+        *ROUND_VIEW_HEADER,
+        # Report only
+        'ID', 'Round', 'Reference', 'User ID', 'IP address', 'Win', 'Settlement',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
-        for r in qs.iterator():
-            yield [
-                r.id, r.serial_number, r.game_round, r.user_id, r.user.username,
-                ip_for(r.user_id, r.user.signup_ip),
-                game_services.displayed_game(r)[0] or '',
-                float(r.bet_amount), float(r.win_amount),
-                float(r.win_amount - r.bet_amount),
-                float(r.balance_after) if r.balance_after is not None else '',
-                r.settle_status, _d(r.created_at), _d_ist(r.created_at),
-            ]
+        for chunk in _iter_query_chunks(qs, 500):
+            # Bet ids for the chunk's sportsbook rounds in one lookup.
+            bet_ids = game_services.stake_bet_ids(
+                [r.stake_serial or r.serial_number for r in chunk]
+            )
+            for r in chunk:
+                yield [
+                    *_round_view_cells(r, bet_ids.get(r.stake_serial or r.serial_number)),
+                    r.id, r.game_round or '', r.serial_number or '', r.user_id,
+                    ip_for(r.user_id, r.user.signup_ip),
+                    float(r.win_amount), _shown(r.settle_status),
+                ]
 
     return header, rows()
+
+
+def _sports_rounds_q() -> Q:
+    """Rounds that belong on the sports side of casino/sports reports.
+
+    Live sportsbook play is stored as ``game_rounds`` on a sports-category
+    game. The denormalized slug and the ``is_sports`` flag are both accepted
+    so a stale slug still files correctly after an admin retags the vertical.
+    Rounds whose catalog FK was cleared still follow the launch session.
+    """
+    slugs = sports_category_slugs()
+    tagged = Q(game__category__in=slugs) | Q(game__category_ref__is_sports=True)
+    via_session = Q(game__isnull=True) & (
+        Q(session__game__category__in=slugs)
+        | Q(session__game__category_ref__is_sports=True)
+    )
+    return tagged | via_session
+
+
+def _callback_maps_for_rounds(rounds) -> tuple[dict, dict]:
+    """Stake payload and settlement remark, keyed by callback serial number.
+
+    Match/market/odds for an aggregator sports round live in the stake
+    callback, not on ``GameRound``. One lookup covers a whole export chunk.
+    """
+    lookup_serials = {
+        s for r in rounds for s in (r.stake_serial, r.serial_number) if s
+    }
+    payload_by_serial: dict = {}
+    remark_by_serial: dict = {}
+    if not lookup_serials:
+        return payload_by_serial, remark_by_serial
+    logs = file_log_store.records(
+        file_log_store.GAME_CALLBACK,
+        predicate=lambda row: row.get('serial_number') in lookup_serials,
+    )
+    for row in logs:
+        serial = row.get('serial_number')
+        payload = row.get('decrypted_payload')
+        result = row.get('result')
+        message = row.get('message')
+        payload_by_serial.setdefault(serial, payload)
+        if result == GameCallbackLog.Result.SETTLED:
+            remark_by_serial[serial] = message
+    return payload_by_serial, remark_by_serial
+
+
+def _iter_query_chunks(qs, size=500):
+    batch = []
+    for obj in qs.iterator(chunk_size=size):
+        batch.append(obj)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _as_float(value, default=0.0):
+    if value is None or value == '':
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _round_sports_status(r: GameRound) -> str:
+    if r.settle_status == GameRound.SettleStatus.PENDING:
+        return 'pending'
+    if r.win_amount > r.bet_amount:
+        return 'won'
+    if r.win_amount < r.bet_amount:
+        return 'lost'
+    return 'settled'
 
 
 def _report_casino(date_from, date_to, member_id=None):
@@ -1949,76 +2965,105 @@ def _report_casino(date_from, date_to, member_id=None):
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'Round', 'User ID', 'Username', 'IP address', 'Game', 'Category',
-        'Provider', 'Bet', 'Win', 'P&L', 'Currency', 'Settlement', 'Created',
-        'Created (ITZ)',
+        *ROUND_VIEW_HEADER,
+        # Report only
+        'ID', 'Round', 'User ID', 'IP address', 'Win', 'Currency', 'Settlement',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
         for r in qs.iterator():
-            game_name, category, provider = game_services.displayed_game(r)
             yield [
-                r.id, r.game_round, r.user_id, r.user.username,
+                *_round_view_cells(r),
+                r.id, r.game_round or '', r.user_id,
                 ip_for(r.user_id, r.user.signup_ip),
-                game_name or '',
-                category or '',
-                provider or '',
-                float(r.bet_amount), float(r.win_amount),
-                float(r.win_amount - r.bet_amount),
-                r.currency, r.settle_status,
-                _d(r.created_at), _d_ist(r.created_at),
+                float(r.win_amount), r.currency, _shown(r.settle_status),
             ]
 
     return header, rows()
 
 
 def _report_sports(date_from, date_to, member_id=None):
-    """Sportsbook stakes, one row per bet, with its event and market resolved.
-
-    ``SportBet.profit_loss`` is stored signed from the house's side; the column
-    here is the player's result, so it carries the negated value — matching how
-    the player profile reports the same number.
-    """
-    qs = SportBet.objects.select_related('user', 'event', 'market').order_by(
-        '-created_at'
+    """Sportsbook stakes from aggregator sports-category game rounds."""
+    rounds = (
+        GameRound.objects.select_related(
+            'user', 'game', 'game__provider', 'session', 'session__game',
+            'session__game__provider',
+        )
+        .filter(_sports_rounds_q())
+        .order_by('-created_at')
     )
-    qs = _apply_member_filter(qs, member_id)
+    rounds = _apply_member_filter(rounds, member_id)
     if date_from:
-        qs = qs.filter(created_at__date__gte=date_from)
+        rounds = rounds.filter(created_at__date__gte=date_from)
     if date_to:
-        qs = qs.filter(created_at__date__lte=date_to)
+        rounds = rounds.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'User ID', 'Username', 'IP address', 'Sport', 'Competition',
-        'Event', 'Market', 'Market type', 'Selection', 'Side', 'Odds', 'Stake',
-        'Liability', 'Exposure', 'Player P&L', 'Commission', 'Status', 'Placed',
-        'Placed (ITZ)', 'Settled', 'Settled (ITZ)',
+        # The player profile's Sports tab, with the player in front — the tab
+        # sits under one player, this report spans every player.
+        # Runs is the line shown in the bet's detail (Round Details > Runs).
+        'Full name', 'Username', 'ID', 'Bet ID', 'Match ID', 'Sports Type',
+        'League Name', 'Home Name', 'Away Name', 'Runs', 'Odds',
+        'Balance Before', 'Bet Amount', 'Balance After', 'Result', 'Outcome',
+        'Status', 'Bet Placed At', 'Settled At', 'Remark',
+        # Report only
+        'User ID', 'IP address', 'Event', 'Market', 'Market type', 'Selection',
+        'Side', 'Liability', 'Exposure', 'Commission', 'Source', 'Provider',
     ]
     ip_for = _PlayerIpLookup()
 
+    def round_rows():
+        for chunk in _iter_query_chunks(rounds, 500):
+            payload_by_serial, remark_by_serial = _callback_maps_for_rounds(chunk)
+            for r in chunk:
+                game_name, category, provider = game_services.displayed_game(r)
+                stake_serial = r.stake_serial or r.serial_number
+                detail = _aggregator_sports_detail(payload_by_serial.get(stake_serial))
+                runs = detail.get('runs') if detail.get('runs') is not None else detail.get('line')
+                remarks = [
+                    remark_by_serial.get(s)
+                    for s in dict.fromkeys((stake_serial, r.serial_number))
+                ]
+                pending = r.settle_status == GameRound.SettleStatus.PENDING
+                result, outcome = _result_cells(pending, float(r.win_amount - r.bet_amount))
+                # Placement time when the aggregator sent one, as on the profile.
+                placed = _parse_when(detail.get('placed_at')) or r.created_at
+                yield r.created_at, [
+                    r.user.full_name, r.user.username, r.serial_number or r.id,
+                    provider_bet_id(payload_by_serial.get(stake_serial)) or '',
+                    detail.get('event_key') or '',
+                    detail.get('sport') or category or '',
+                    detail.get('league') or '',
+                    detail.get('home') or '', detail.get('away') or '',
+                    _runs_cell(runs),
+                    _as_float(detail.get('odds'), detail.get('odds') or ''),
+                    float(r.balance_before) if r.balance_before is not None else None,
+                    float(r.bet_amount),
+                    float(r.balance_after) if r.balance_after is not None else None,
+                    result, outcome, _shown(_round_sports_status(r)),
+                    _d(placed),
+                    # Blank while the bet is open, as on the profile.
+                    None if pending else _d(r.settled_at),
+                    ' | '.join(m for m in remarks if m),
+                    r.user_id, ip_for(r.user_id, r.user.signup_ip),
+                    detail.get('event_name') or game_name or '',
+                    detail.get('market_name') or '',
+                    '',
+                    detail.get('selection_name') or (f"Runs: {runs}" if runs is not None else game_name) or '',
+                    detail.get('side') or '',
+                    float(r.bet_amount), 0, 0,
+                    'Sportsbook', provider or '',
+                ]
+
     def rows():
-        for b in qs.iterator():
-            event = b.event if b.event_id else None
-            market = b.market if b.market_id else None
-            yield [
-                b.id, b.user_id, b.user.username,
-                ip_for(b.user_id, b.user.signup_ip),
-                event.sport if event else '',
-                (event.competition or '') if event else '',
-                event.name if event else '',
-                market.name if market else '',
-                market.market_type if market else '',
-                b.selection_name or '', b.side, float(b.odds), float(b.stake),
-                float(b.liability), float(b.exposure),
-                -float(b.profit_loss), float(b.commission),
-                b.status, _d(b.placed_at), _d_ist(b.placed_at),
-                _d(b.settled_at), _d_ist(b.settled_at),
-            ]
+        for _created, row in round_rows():
+            yield row
 
     return header, rows()
 
 
 def _report_bonuses(date_from, date_to, member_id=None):
+    """Issued-bonus ledger: each award joined to the player and campaign."""
     qs = UserBonus.objects.select_related('user', 'bonus').order_by('-created_at')
     qs = _apply_member_filter(qs, member_id)
     if date_from:
@@ -2026,44 +3071,288 @@ def _report_bonuses(date_from, date_to, member_id=None):
     if date_to:
         qs = qs.filter(created_at__date__lte=date_to)
     header = [
-        'ID', 'User ID', 'Username', 'IP address', 'Bonus', 'Amount', 'Source',
-        'Status', 'Wagering required', 'Wagering done', 'Created',
-        'Created (ITZ)',
+        # Bonuses page, Issued tab: Player is the username over the player id,
+        # Wagering is done over required.
+        'Player', 'Player ID', 'Bonus', 'Source', 'Amount', 'Wagering done',
+        'Wagering required', 'Status', 'Granted',
+        # Report only
+        'ID', 'IP address', 'Type', 'Promo code', 'Expires',
     ]
     ip_for = _PlayerIpLookup()
 
     def rows():
-        for ub in qs.iterator():
+        for ub in qs.iterator(chunk_size=2000):
+            bonus = ub.bonus
             yield [
-                ub.id, ub.user_id, ub.user.username,
-                ip_for(ub.user_id, ub.user.signup_ip),
-                (ub.bonus.display_title or ub.bonus.name) if ub.bonus else (ub.notes or ''),
-                float(ub.amount), ub.source, ub.status,
-                float(ub.wagering_required), float(ub.wagering_completed),
-                _d(ub.created_at), _d_ist(ub.created_at),
+                ub.user.username, ub.user_id,
+                (bonus.display_title or bonus.name) if bonus else (ub.notes or ''),
+                _shown(ub.source), float(ub.amount),
+                float(ub.wagering_completed), float(ub.wagering_required),
+                _shown(ub.status), _d(ub.created_at),
+                ub.id, ip_for(ub.user_id, ub.user.signup_ip),
+                bonus.bonus_type if bonus else '',
+                bonus.promo_code if bonus else '',
+                _d(ub.expires_at),
             ]
 
     return header, rows()
+
+
+def _catalog_for_round(r: GameRound):
+    """Game and provider behind a round, using the same fallback as history.
+
+    A lobby callback can land with no catalog game of its own; the launch
+    session still names the provider the stake was placed with.
+    """
+    game = r.game
+    if game is None and r.session_id and r.session is not None:
+        game = r.session.game
+    name, category, provider_name = game_services.displayed_game(r)
+    provider = game.provider if game is not None and game.provider_id else None
+    return game, provider, name or '', category or '', provider_name or ''
+
+
+def _provider_result(rounds: int, pending: int, net: Decimal) -> str:
+    if rounds == 0:
+        return 'No play'
+    if rounds == pending:
+        return 'Pending'
+    if net > 0:
+        return 'Win'
+    if net < 0:
+        return 'Loss'
+    return 'Even'
+
+
+def _report_providers(date_from, date_to, member_id=None):
+    """Provider and game totals an operator can download and check.
+
+    Every row keeps the provider id, name, slug and status next to the bet,
+    the payout (Win) and the player's win or loss. Win/Loss is the settled
+    payout minus the settled stake, so a positive figure is a player win and
+    a negative one is a player loss. Open stakes sit in Pending bet and are
+    not treated as losses. Providers with no play in the range still appear,
+    unless the export is narrowed to one player.
+    """
+    qs = GameRound.objects.select_related(
+        'game', 'game__provider', 'session', 'session__game', 'session__game__provider',
+    ).order_by('id')
+    qs = _apply_member_filter(qs, member_id)
+    if date_from:
+        qs = qs.filter(created_at__date__gte=date_from)
+    if date_to:
+        qs = qs.filter(created_at__date__lte=date_to)
+
+    buckets: dict = {}
+    for r in qs.iterator(chunk_size=2000):
+        game, provider, game_name, category, provider_name = _catalog_for_round(r)
+        provider_id = provider.id if provider else 0
+        game_id = game.id if game is not None else 0
+        key = (provider_id, game_id, game_name)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {
+                'provider_id': provider.id if provider else '',
+                'provider': provider.name if provider else (provider_name or 'Unassigned'),
+                'slug': provider.slug if provider else '',
+                'status': (
+                    'Active' if provider.is_active else 'Inactive'
+                ) if provider else '',
+                'game_id': game.id if game is not None else '',
+                'game': game_name or (game.name if game is not None else ''),
+                'category': category or (game.category if game is not None else ''),
+                'rounds': 0,
+                'pending': 0,
+                'bet': Decimal(0),
+                'pending_bet': Decimal(0),
+                'win': Decimal(0),
+            }
+            buckets[key] = bucket
+        pending = r.settle_status == GameRound.SettleStatus.PENDING
+        bucket['rounds'] += 1
+        if pending:
+            bucket['pending'] += 1
+            bucket['pending_bet'] += r.bet_amount or 0
+        else:
+            bucket['bet'] += r.bet_amount or 0
+            bucket['win'] += r.win_amount or 0
+
+    # Catalogue size, integration and date added, as the Providers page lists them.
+    providers = {
+        p.id: p for p in GameProvider.objects.annotate(games=Count('game'))
+    }
+
+    if not member_id:
+        played = {b['provider_id'] for b in buckets.values() if b['provider_id'] != ''}
+        for p in providers.values():
+            if p.id in played:
+                continue
+            buckets[(p.id, 0, '')] = {
+                'provider_id': p.id,
+                'provider': p.name,
+                'slug': p.slug,
+                'status': 'Active' if p.is_active else 'Inactive',
+                'game_id': '',
+                'game': '',
+                'category': '',
+                'rounds': 0,
+                'pending': 0,
+                'bet': Decimal(0),
+                'pending_bet': Decimal(0),
+                'win': Decimal(0),
+            }
+
+    ordered = sorted(
+        buckets.values(),
+        key=lambda b: ((b['provider'] or '').lower(), (b['game'] or '').lower()),
+    )
+    header = [
+        # Providers page
+        'Provider', 'Slug', 'Games', 'Integration', 'Status', 'Added',
+        # Report only: play per game under the provider
+        'Game ID', 'Game', 'Category', 'Rounds', 'Pending', 'Bet',
+        'Pending bet', 'Win', 'Win/Loss', 'Result', 'Provider ID',
+    ]
+
+    def rows():
+        for b in ordered:
+            net = b['win'] - b['bet']
+            p = providers.get(b['provider_id'])
+            yield [
+                b['provider'], b['slug'], p.games if p else '',
+                _provider_integration(p) if p else '', b['status'],
+                _d(p.created_at) if p else '',
+                b['game_id'], b['game'], b['category'],
+                b['rounds'], b['pending'],
+                float(b['bet']), float(b['pending_bet']), float(b['win']),
+                float(net),
+                _provider_result(b['rounds'], b['pending'], net),
+                b['provider_id'],
+            ]
+
+    return header, rows()
+
+
+def _report_affiliates(date_from, date_to, member_id=None):
+    """Affiliate accounts and their current commission balances."""
+    from core.affiliate_models import Affiliate
+
+    qs = Affiliate.objects.order_by('-created_at')
+    if date_from:
+        qs = qs.filter(created_at__date__gte=date_from)
+    if date_to:
+        qs = qs.filter(created_at__date__lte=date_to)
+    if member_id:
+        term = str(member_id).strip()
+        match = (
+            Q(name__icontains=term)
+            | Q(code__icontains=term)
+            | Q(email__icontains=term)
+            | Q(phone__icontains=term)
+        )
+        if term.isdigit():
+            match |= Q(id=int(term))
+        qs = qs.filter(match)
+
+    header = [
+        'Affiliate ID', 'Code', 'Name', 'Email', 'Phone', 'Status',
+        'Commission type', 'Commission rate', 'Referrals', 'Pending commission',
+        'Approved commission', 'Paid commission', 'Total commission',
+        'Payout threshold', 'Currency', 'Parent affiliate ID', 'Created',
+    ]
+
+    def rows():
+        for affiliate in qs.iterator(chunk_size=1000):
+            yield [
+                affiliate.id, affiliate.code, affiliate.name, affiliate.email or '',
+                affiliate.phone or '', _shown(affiliate.status),
+                _shown(affiliate.commission_type), float(affiliate.commission_rate),
+                affiliate.total_referrals, float(affiliate.pending_commission),
+                float(affiliate.approved_commission), float(affiliate.paid_commission),
+                float(affiliate.total_commission), float(affiliate.payout_threshold),
+                affiliate.currency, affiliate.parent_id or '', _d(affiliate.created_at),
+            ]
+
+    return header, rows()
+
+
+def _report_affiliate_commissions(date_from, date_to, member_id=None):
+    """Complete affiliate commission ledger, including manual decisions."""
+    from core.affiliate_models import AffiliateCommissionLedger
+
+    qs = AffiliateCommissionLedger.objects.select_related('affiliate').order_by('-id')
+    if date_from:
+        qs = qs.filter(period_start__gte=date_from)
+    if date_to:
+        qs = qs.filter(period_end__lte=date_to)
+    if member_id:
+        term = str(member_id).strip()
+        match = (
+            Q(affiliate__name__icontains=term)
+            | Q(affiliate__code__icontains=term)
+            | Q(affiliate__email__icontains=term)
+        )
+        if term.isdigit():
+            match |= Q(affiliate_id=int(term))
+        qs = qs.filter(match)
+
+    header = [
+        'Entry ID', 'Affiliate ID', 'Affiliate', 'Code', 'Type', 'Base',
+        'Base amount', 'Rate %', 'Commission amount', 'Currency', 'Status',
+        'Period start', 'Period end', 'Referral ID', 'Source affiliate ID',
+        'Payout ID', 'Approved at', 'Paid at', 'Notes', 'Created',
+    ]
+
+    def rows():
+        for entry in qs.iterator(chunk_size=2000):
+            yield [
+                entry.id, entry.affiliate_id, entry.affiliate.name,
+                entry.affiliate.code, _shown(entry.entry_type),
+                _shown(entry.base_kind), float(entry.base_amount), float(entry.rate),
+                float(entry.amount), entry.currency, _shown(entry.status),
+                entry.period_start.isoformat(), entry.period_end.isoformat(),
+                entry.referral_id or '', entry.source_affiliate_id or '',
+                entry.payout_id or '', _d(entry.approved_at), _d(entry.paid_at),
+                entry.notes or '', _d(entry.created_at),
+            ]
+
+    return header, rows()
+
+
+def _provider_integration(p: GameProvider) -> str:
+    """The Providers page's Integration badges, as text."""
+    label = 'Own account' if p.has_custom_credentials else 'Platform account'
+    return f'{label}, Settles later' if p.delayed_settlement else label
 
 
 # Report kind -> (label, builder). Each builder returns (header, row iterator)
 # so exports stream instead of materialising the whole table in memory.
 REPORT_KINDS = {
     'users': ('Users', lambda f, t, m: _report_users(f, t, m)),
-    'transactions': ('Transactions', lambda f, t, m: _report_transactions(f, t, member_id=m)),
+    'transactions': ('Transactions', lambda f, t, m: _report_transactions(f, t, m)),
     'deposits': (
         'Deposits',
-        lambda f, t, m: _report_transactions(f, t, Transaction.TxType.DEPOSIT, m),
+        lambda f, t, m: _report_cashier(f, t, Transaction.TxType.DEPOSIT, m),
     ),
     'withdrawals': (
         'Withdrawals',
-        lambda f, t, m: _report_transactions(f, t, Transaction.TxType.WITHDRAWAL, m),
+        lambda f, t, m: _report_cashier(f, t, Transaction.TxType.WITHDRAWAL, m),
+    ),
+    'manual-adjustments': (
+        'Manual wallet adjustments',
+        lambda f, t, m: _report_manual_adjustments(f, t, m),
     ),
     'bet-history': ('Bet history', lambda f, t, m: _report_bet_history(f, t, m)),
     'rounds': ('Game rounds', lambda f, t, m: _report_rounds(f, t, m)),
     'casino': ('Casino', lambda f, t, m: _report_casino(f, t, m)),
+    'providers': ('Providers', lambda f, t, m: _report_providers(f, t, m)),
     'sports': ('Sports', lambda f, t, m: _report_sports(f, t, m)),
     'bonuses': ('Issued bonuses', lambda f, t, m: _report_bonuses(f, t, m)),
+    'affiliates': ('Affiliates', lambda f, t, m: _report_affiliates(f, t, m)),
+    'affiliate-commissions': (
+        'Affiliate commissions',
+        lambda f, t, m: _report_affiliate_commissions(f, t, m),
+    ),
 }
 
 
@@ -2077,6 +3366,25 @@ def build_report(kind: str, date_from=None, date_to=None, member_id=None):
     if not entry:
         raise ValueError(f'Unknown report: {kind}')
     return entry[1](date_from, date_to, member_id)
+
+
+# Extra sheets an Excel download carries after the report's own rows. CSV and
+# the on-screen preview hold one table, so they have the rows only.
+REPORT_EXTRA_SHEETS = {
+    'deposits': (('Totals', lambda f, t, m: _deposit_totals_sheet(f, t, m)),),
+    'manual-adjustments': (
+        ('Totals', lambda f, t, m: _deposit_totals_sheet(f, t, m, payments=False)),
+    ),
+}
+
+
+def build_report_sheets(kind: str, date_from=None, date_to=None, member_id=None):
+    """Every sheet of a report's Excel download as ``(name, header, rows)``."""
+    header, rows = build_report(kind, date_from, date_to, member_id)
+    sheets = [(kind, header, rows)]
+    for name, builder in REPORT_EXTRA_SHEETS.get(kind, ()):
+        sheets.append((name, *builder(date_from, date_to, member_id)))
+    return sheets
 
 
 def _is_aura_gaming(provider_name, provider_slug, game_type) -> bool:
@@ -2211,7 +3519,9 @@ def _tx_playable_delta(t: Transaction) -> Decimal | None:
     if t.type == Transaction.TxType.BONUS_CREDIT:
         if t.status != Transaction.Status.COMPLETED:
             return None
-        return abs(amount)
+        # A promotion is always positive; a manual Bonus Money deduction is
+        # stored negative and takes bonus balance away.
+        return amount
     if t.type == Transaction.TxType.REFUND:
         if t.status != Transaction.Status.COMPLETED:
             return None
@@ -2250,58 +3560,122 @@ def _cashier_rows(user_id: int) -> tuple[list[dict], list[dict], list[dict]]:
         Wallet.objects.filter(user_id=user_id).first()
     )
     wallet_after: dict[int, float | None] = {}
+    wallet_before: dict[int, float | None] = {}
+    # Per round: the note on its newest row (how the bet ended) and its oldest
+    # row (the one that placed the bet), which the history keeps as the bet.
+    latest_note: dict = {}
+    bet_row: dict = {}
     for t in txs:
         # Only bet settlements are keyed to a GameRound serial; other types may
         # reuse reference_number for payment refs and must not pick up a round.
+        # A round's balance_after is where its latest settlement left the
+        # wallet, so only the newest row of a round anchors there — the stake
+        # before it is walked like the rest. A paid sports bet books its stake
+        # and payout under different serials of the same round, so rows are
+        # matched by round, not by reference.
+        delta = _tx_playable_delta(t)
         round_after = None
         if t.type == Transaction.TxType.BET_SETTLEMENT:
-            round_after = game_info.get(t.reference_number, {}).get('balance_after')
-        delta = _tx_playable_delta(t)
+            info = game_info.get(t.reference_number, {})
+            round_pk = info.get('round_pk')
+            if round_pk is not None:
+                if round_pk not in latest_note:
+                    latest_note[round_pk] = t.notes
+                    round_after = info.get('balance_after')
+                bet_row[round_pk] = t.id
         if round_after is not None:
-            wallet_after[t.id] = float(round_after)
             running = Decimal(str(round_after))
-            if delta is not None:
-                running -= delta
-        elif delta is not None:
-            wallet_after[t.id] = float(running)
+        wallet_after[t.id] = float(running)
+        if delta is not None:
             running -= delta
-        else:
-            wallet_after[t.id] = float(running)
+        # After stepping back over this row, ``running`` is the balance it
+        # started from.
+        wallet_before[t.id] = float(running)
 
     deposits, withdrawals, history = [], [], []
     for t in txs:
+        category = wallet_adjustments.describe(t)
+        round_info = game_info.get(t.reference_number, {})
+        balance_after = wallet_after.get(t.id)
+        after_result = None
+        description = t.notes
+        folded = False
+        if t.type == Transaction.TxType.BET_SETTLEMENT:
+            round_pk = round_info.get('round_pk')
+            bet = round_info.get('bet_amount')
+            pending = round_info.get('pending')
+            # One row per bet: a payout (or manual correction) booked after the
+            # stake folds into the row that placed the bet, so the row reads
+            # Before − Bet = After, then After + payout = After Result. Other
+            # bets settled in between are left out, so every row adds up.
+            folded = round_pk is not None and bet_row[round_pk] != t.id
+            if round_pk is not None and bet is not None:
+                after_stake = Decimal(str(wallet_before[t.id])) - Decimal(str(bet))
+                balance_after = float(after_stake)
+                if not pending:
+                    win = Decimal(str(round_info.get('win_amount') or 0))
+                    after_result = float(after_stake + win)
+                description = _bet_description(
+                    latest_note[round_pk],
+                    'pending' if pending
+                    else ('won' if round_info['profit_loss'] >= 0 else 'lost'),
+                )
+            elif not pending:
+                after_result = balance_after
+        pl = round_info.get('profit_loss')
+        if pl is None and t.type == Transaction.TxType.BET_SETTLEMENT:
+            if t.notes == 'Win':
+                bet_amt = round_info.get('bet_amount')
+                if bet_amt is not None and float(t.amount) > bet_amt:
+                    pl = float(t.amount) - bet_amt
+                else:
+                    pl = float(t.amount)
+            elif t.notes == 'Loss':
+                pl = -float(t.amount)
         history.append(
             {
                 'id': t.id,
                 'round_id': t.reference_number,
-                'provider': game_info.get(t.reference_number, {}).get('provider'),
-                'game_name': game_info.get(t.reference_number, {}).get('game_name'),
+                'bet_id': round_info.get('bet_id'),
+                'provider': round_info.get('provider'),
+                'game_name': round_info.get('game_name'),
                 'created_at': t.created_at.isoformat(),
-                'description': t.notes,
+                'settled_at': _tx_settled_at(t, game_info),
+                'description': description,
                 'type': t.type,
+                **category,
                 'amount': float(t.amount),
-                # Playable wallet balance after this credit/debit — not the
-                # movement size (that is ``amount``).
-                'wallet_balance': wallet_after.get(t.id),
+                'bet_amount': round_info.get('bet_amount'),
+                'win_amount': round_info.get('win_amount'),
+                'profit_loss': pl,
+                'pending': bool(round_info.get('pending')),
+                # Folded into its bet's row; left out of the profile history.
+                'folded': folded,
+                # Playable wallet balance after this credit/debit — for a bet,
+                # after its stake was taken. Not the movement size (``amount``).
+                'wallet_balance': balance_after,
+                'balance_before': wallet_before.get(t.id),
+                'balance_after_result': after_result,
                 'status': t.status,
                 'currency': t.currency,
             }
         )
-        # Money-in and money-out are not just deposit/withdrawal rows: an admin
-        # adjustment or a refund moves real balance too, so the cashier tables
-        # list them alongside, split by the sign of the amount (credit -> the
-        # Deposits table, debit -> Withdraws). Every status is included —
-        # pending, rejected and failed rows matter to whoever reads the profile.
+        # The cashier tables follow the Deposits/Withdrawals pages: Deposits
+        # lists payment deposits and every manual wallet adjustment (either
+        # wallet, either direction, tagged with its category), Withdraws lists
+        # payouts. A refund moves real balance too and is filed by its sign.
+        # Every status is included — pending, rejected and failed rows matter
+        # to whoever reads the profile.
         amount = float(t.amount)
-        if t.type == Transaction.TxType.DEPOSIT:
+        if t.type == Transaction.TxType.DEPOSIT or category['adjustment_category']:
             money_in = True
         elif t.type == Transaction.TxType.WITHDRAWAL:
             money_in = False
-        elif t.type in (Transaction.TxType.ADJUSTMENT, Transaction.TxType.REFUND):
+        elif t.type == Transaction.TxType.REFUND:
             money_in = amount >= 0
         else:
-            # bonus_credit / bet_settlement are gameplay ledger rows; they stay
-            # in the transaction history only.
+            # Promotional bonus credits and bet settlements are gameplay
+            # ledger rows; they stay in the transaction history only.
             continue
 
         if money_in:
@@ -2311,6 +3685,7 @@ def _cashier_rows(user_id: int) -> tuple[list[dict], list[dict], list[dict]]:
                     'updated_at': t.updated_at.isoformat(),
                     'created_at': t.created_at.isoformat(),
                     'type': t.type,
+                    **category,
                     'payment_method': t.payment_method,
                     'provider_id': t.provider_id,
                     'provider_name': provider_names.get(t.provider_id),
@@ -2329,6 +3704,7 @@ def _cashier_rows(user_id: int) -> tuple[list[dict], list[dict], list[dict]]:
                     'updated_at': t.updated_at.isoformat(),
                     'created_at': t.created_at.isoformat(),
                     'type': t.type,
+                    **category,
                     'payment_method': t.payment_method,
                     'provider_name': provider_names.get(t.provider_id),
                     'description': t.notes,
@@ -2338,7 +3714,21 @@ def _cashier_rows(user_id: int) -> tuple[list[dict], list[dict], list[dict]]:
                     'currency': t.currency,
                 }
             )
+    wallet_adjustments.attach(deposits)
+    wallet_adjustments.attach(history)
     return deposits, withdrawals, history
+
+
+def _tx_settled_at(t, game_info: dict) -> str | None:
+    """When a ledger row was resolved: the round's settle time for a bet
+    settlement, otherwise the row's last update once it left ``pending``."""
+    if t.type == Transaction.TxType.BET_SETTLEMENT:
+        settled = game_info.get(t.reference_number, {}).get('settled_at')
+        if settled is not None:
+            return settled.isoformat()
+    if t.status == 'pending':
+        return None
+    return t.updated_at.isoformat()
 
 
 def _round_game_info(serials: set) -> dict:
@@ -2353,9 +3743,11 @@ def _round_game_info(serials: set) -> dict:
     if not serials:
         return {}
     rows = (
-        GameRound.objects.filter(serial_number__in=serials)
+        GameRound.objects.filter(Q(serial_number__in=serials) | Q(stake_serial__in=serials))
         .values_list(
+            'id',
             'serial_number',
+            'stake_serial',
             'game_name',
             'game__name',
             'game__provider__name',
@@ -2363,10 +3755,35 @@ def _round_game_info(serials: set) -> dict:
             'session__game__name',
             'session__game__provider__name',
             'balance_after',
+            'settled_at',
+            'bet_amount',
+            'win_amount',
+            'settle_status',
         )
     )
-    return {
-        serial: {
+    # Only sportsbook rounds have a bet id. The profile reads every round the
+    # player ever had, so casino rounds' callbacks are not fetched for nothing.
+    sports = (
+        GameRound.objects.filter(Q(serial_number__in=serials) | Q(stake_serial__in=serials))
+        .filter(_sports_rounds_q())
+        .values_list('serial_number', 'stake_serial')
+    )
+    bet_ids = game_services.stake_bet_ids([stake or serial for serial, stake in sports])
+    mapping = {}
+    for (
+        round_pk, serial_number, stake_serial, round_game_name, catalog_name,
+        provider_name, session_game_name, session_catalog_name,
+        session_provider_name, balance_after, settled_at, bet_amount, win_amount,
+        settle_status,
+    ) in rows:
+        bet = float(bet_amount) if bet_amount is not None else 0.0
+        win = float(win_amount) if win_amount is not None else 0.0
+        info = {
+            # The stake and payout serials both resolve here, so ledger rows
+            # are grouped per round by this, not by their reference.
+            'round_pk': round_pk,
+            'pending': settle_status == GameRound.SettleStatus.PENDING,
+            'bet_id': bet_ids.get(stake_serial or serial_number),
             # The round records the table actually played when the callback UID
             # is in the catalog. A live-table callback that is not in the
             # catalog keeps the launch session's name instead.
@@ -2379,13 +3796,16 @@ def _round_game_info(serials: set) -> dict:
             'balance_after': (
                 float(balance_after) if balance_after is not None else None
             ),
+            'settled_at': settled_at,
+            'bet_amount': float(bet_amount) if bet_amount is not None else None,
+            'win_amount': float(win_amount) if win_amount is not None else None,
+            'profit_loss': float(win - bet),
         }
-        for (
-            serial, round_game_name, catalog_name, provider_name,
-            session_game_name, session_catalog_name, session_provider_name,
-            balance_after,
-        ) in rows
-    }
+        if serial_number:
+            mapping[serial_number] = info
+        if stake_serial:
+            mapping[stake_serial] = info
+    return mapping
 
 
 def _payment_provider_names(provider_ids: set) -> dict:
@@ -2426,12 +3846,13 @@ def _aggregator_sports_detail(payload: dict | None) -> dict:
     home = (inner.get('homeName_en') or inner.get('homeName') or '').strip()
     away = (inner.get('awayName_en') or inner.get('awayName') or '').strip()
     selection = (inner.get('betChoice_en') or inner.get('betChoice') or '').strip()
+    line = inner.get('line') or inner.get('hdp')
     return {
         'event_name': f'{home} v {away}' if home and away else None,
         'event_key': inner.get('matchId'),
         'sport': inner.get('sportTypeName_en') or inner.get('sportTypeName'),
         'market_name': inner.get('betTypeName_en') or inner.get('betTypeName'),
-        'selection_name': selection or None,
+        'selection_name': selection or (f"Runs: {line}" if line is not None else None),
         # Shown as Home/Away, and used by _aggregator_winner() below — the
         # aggregator never sends an explicit result/winner field, so a two-way
         # market (both sides named at placement, no draw) is the only case a
@@ -2441,6 +3862,8 @@ def _aggregator_sports_detail(payload: dict | None) -> dict:
         'league': inner.get('leagueName_en') or inner.get('leagueName'),
         'odds': inner.get('odds'),
         'placed_at': inner.get('betTime'),
+        'line': line,
+        'runs': line,
     }
 
 
@@ -2478,40 +3901,40 @@ def _betslip_sports_detail(inner: dict) -> dict:
         'placed_at': placed_at,
     }
     if len(bets) != 1:
-        selections = [text(b.get('outcome_name')) for b in bets]
+        selections = [
+            text(b.get('outcome_name')) or (f"Runs: {b.get('line')}" if b.get('line') is not None else None)
+            for b in bets
+        ]
         detail['selection_name'] = ', '.join(s for s in selections if s) or None
+        lines = [b.get('line') for b in bets if b.get('line') is not None]
+        if lines:
+            detail['line'] = lines[0] if len(lines) == 1 else lines
+            detail['runs'] = detail['line']
         return detail
 
     bet = bets[0]
     backlay = (text(bet.get('backlay')) or '').lower()
     sides = [text(c) for c in bet.get('competitor_name') or []]
     home, away = (sides[0], sides[1]) if len(sides) == 2 else (None, None)
+    line = bet.get('line') if bet.get('line') is not None else inner.get('line')
+    outcome_name = text(bet.get('outcome_name'))
+    selection_name = outcome_name
+    if not selection_name and line is not None:
+        selection_name = f"Runs: {line}"
+
     detail.update({
         'event_name': f'{home} v {away}' if home and away else None,
         'event_key': text(bet.get('event_id')),
         'market_name': text(bet.get('market_name')),
-        'selection_name': text(bet.get('outcome_name')),
+        'selection_name': selection_name,
+        'line': line,
+        'runs': line,
         'home': home,
         'away': away,
         'odds': text(bet.get('odds')) or detail['odds'],
         'side': {'b': 'back', 'back': 'back', 'l': 'lay', 'lay': 'lay'}.get(backlay),
     })
     return detail
-
-
-_EVENT_SIDES_RE = re.compile(r'\s+vs?\.?\s+', re.IGNORECASE)
-
-
-def _event_sides(name: str | None) -> tuple[str | None, str | None]:
-    """Home/away out of an exchange event name such as "India A v Australia A".
-
-    The exchange stores only the combined name. Anything that doesn't split
-    into exactly two sides is left blank rather than guessed.
-    """
-    parts = [p.strip() for p in _EVENT_SIDES_RE.split(name or '')]
-    if len(parts) != 2 or not all(parts):
-        return None, None
-    return parts[0], parts[1]
 
 
 def _aggregator_winner(status: str, detail: dict, fallback_selection) -> str | None:
@@ -2542,86 +3965,38 @@ def _aggregator_winner(status: str, detail: dict, fallback_selection) -> str | N
     return None
 
 
-def _sport_bet_rows(user_id: int) -> list[dict]:
+def _sports_round_rows(user_id: int) -> list[dict]:
     """Sports stakes for the player profile panel.
 
-    Combines exchange ``sport_bets`` with aggregator ``game_rounds`` on
-    sports-category games — the same split agent reports use. Live sports play
-    lands in ``game_rounds``; the exchange table stays empty until that book
-    takes stakes, so reading only ``sport_bets`` left the panel blank.
+    Sports play is recorded as aggregator ``game_rounds`` on sports-category
+    games, including the original stake callback and its settlement callback.
     """
     merged: list[dict] = []
 
-    exchange = (
-        SportBet.objects.select_related('event', 'market')
+    rounds = list(
+        GameRound.objects.select_related(
+            'game', 'game__provider', 'session', 'session__game',
+            'session__game__provider',
+        )
         .filter(user_id=user_id)
+        .filter(_sports_rounds_q())
         .order_by('-created_at')[:50]
     )
-    for b in exchange:
-        home, away = _event_sides(b.event.name if b.event_id else None)
-        merged.append({
-            'id': b.id,
-            'selection_name': b.selection_name,
-            'event_name': b.event.name if b.event_id else None,
-            'event_key': b.event.event_key if b.event_id else None,
-            'sport': b.event.sport if b.event_id else None,
-            'home': home,
-            'away': away,
-            'league': b.event.competition if b.event_id else None,
-            'market_name': b.market.name if b.market_id else None,
-            # Set by whoever resolves the market — the authoritative result,
-            # not a guess. Null until the market settles.
-            'winner': b.market.winning_selection if b.market_id else None,
-            'side': b.side,
-            'odds': float(b.odds),
-            'stake': float(b.stake),
-            # profit_loss is stored house-signed; the player's P/L is its negative.
-            'profit_loss': -float(b.profit_loss),
-            'status': b.status,
-            # Exchange bets are placed in-house — no aggregator callback, so
-            # no callback remark to show.
-            'remark': None,
-            'placed_at': (b.placed_at or b.created_at).isoformat(),
-            'created_at': b.created_at.isoformat(),
-            '_sort': b.created_at,
-        })
-
-    sports = sports_category_slugs()
-    if sports:
-        rounds = list(
-            GameRound.objects.select_related('game')
-            .filter(user_id=user_id, game__category__in=sports)
-            .order_by('-created_at')[:50]
-        )
+    if rounds:
         # The match/market a round was actually placed on lives in the *stake*
         # callback's raw payload (see _aggregator_sports_detail), keyed by
         # whichever serial number was the placement's — stake_serial once a
         # result callback has taken over serial_number, else serial_number
         # itself for a round still pending. The result callback (serial_number
         # once a payout has been folded in) is fetched too, for its remark.
-        # One batched lookup for the page.
-        lookup_serials = {
-            s for r in rounds for s in (r.stake_serial, r.serial_number) if s
-        }
-        payload_by_serial: dict = {}
-        remark_by_serial: dict = {}
-        logs = (
-            GameCallbackLog.objects.filter(serial_number__in=lookup_serials)
-            .order_by('id')
-            .values_list('serial_number', 'decrypted_payload', 'result', 'message')
-        )
-        for serial, payload, result, message in logs:
-            payload_by_serial.setdefault(serial, payload)
-            # A redelivered callback is logged again as 'duplicate'; the remark
-            # worth showing is the one written when it actually moved the
-            # wallet ("bet=100.0 win=0 bal=997.20").
-            if result == GameCallbackLog.Result.SETTLED:
-                remark_by_serial[serial] = message
+        payload_by_serial, remark_by_serial = _callback_maps_for_rounds(rounds)
+        split_payouts = GameRoundRepository.with_separate_payout(rounds)
         for r in rounds:
             pending = r.settle_status == GameRound.SettleStatus.PENDING
             name = r.game_name or (r.game.name if r.game else None)
             stake_serial = r.stake_serial or r.serial_number
             detail = _aggregator_sports_detail(payload_by_serial.get(stake_serial))
+            runs = detail.get('runs') if detail.get('runs') is not None else detail.get('line')
             # Stake first, then the payout if it came as its own callback.
             remarks = [
                 remark_by_serial.get(s)
@@ -2632,10 +4007,13 @@ def _sport_bet_rows(user_id: int) -> list[dict]:
                 else ('lost' if r.win_amount < r.bet_amount else 'settled')
             )
             merged.append({
-                # serial_number is unique across rounds and avoids clashing with
-                # exchange SportBet ids in the profile table's React keys.
+                # serial_number identifies the provider's stake in the profile
+                # table and remains stable when a settlement callback arrives.
                 'id': r.serial_number or r.id,
-                'selection_name': detail.get('selection_name') or name,
+                'bet_id': provider_bet_id(payload_by_serial.get(stake_serial)),
+                'selection_name': detail.get('selection_name') or (f"Runs: {runs}" if runs is not None else name),
+                'line': runs,
+                'runs': runs,
                 'event_name': detail.get('event_name') or name,
                 'event_key': detail.get('event_key'),
                 'sport': detail.get('sport') or (r.game.category if r.game else None),
@@ -2647,13 +4025,28 @@ def _sport_bet_rows(user_id: int) -> list[dict]:
                 'side': detail.get('side'),
                 'odds': detail.get('odds'),
                 'stake': float(r.bet_amount),
+                'bet_amount': float(r.bet_amount),
+                'win_amount': float(r.win_amount),
+                'balance_before': (
+                    float(r.balance_before) if r.balance_before is not None else None
+                ),
+                'balance_after': (
+                    float(r.balance_after) if r.balance_after is not None else None
+                ),
                 'profit_loss': (
                     None if pending else float(r.win_amount - r.bet_amount)
                 ),
                 'status': status,
                 'remark': ' | '.join(m for m in remarks if m) or None,
                 'placed_at': detail.get('placed_at') or r.created_at.isoformat(),
+                'settled_at': r.settled_at.isoformat() if r.settled_at else None,
                 'created_at': r.created_at.isoformat(),
+                # The round as bet history serializes it, so its result can be
+                # set by hand here with the same dialog and the same rule.
+                'round': {
+                    **game_services.serialize_round(r),
+                    'editable': r.bet_amount > 0 and r.id not in split_payouts,
+                },
                 '_sort': r.created_at,
             })
 
@@ -2666,22 +4059,17 @@ def _sport_bet_rows(user_id: int) -> list[dict]:
 def _player_financials(user_id: int) -> dict:
     """The money summary in the profile header.
 
-    Deposits and withdrawals count completed transactions only, using the same
-    type filter as the console's Deposits/Withdrawals pages so manual wallet
-    adjustments are included and the two screens agree. Gross profit is
+    Deposits and withdrawals count completed payments only: a manual wallet
+    adjustment is never a deposit or a withdrawal, matching the payment totals
+    on the Deposits/Withdrawals pages and the dashboard. Gross profit is
     the player's casino + sportsbook result; net profit is that less what they
     were given in bonuses, which is what the reference's Net Profit column means.
     """
     money = Transaction.objects.filter(
         user_id=user_id, status=Transaction.Status.COMPLETED
     ).aggregate(
-        deposits=Sum(
-            Abs('amount'), filter=_cashier_type_filter(Transaction.TxType.DEPOSIT)
-        ),
-        # Debit adjustments are stored signed; count their magnitude.
-        withdrawals=Sum(
-            Abs('amount'), filter=_cashier_type_filter(Transaction.TxType.WITHDRAWAL)
-        ),
+        deposits=Sum(Abs('amount'), filter=Q(type=Transaction.TxType.DEPOSIT)),
+        withdrawals=Sum(Abs('amount'), filter=Q(type=Transaction.TxType.WITHDRAWAL)),
     )
 
     rounds = GameRound.objects.filter(user_id=user_id).aggregate(
@@ -2689,22 +4077,17 @@ def _player_financials(user_id: int) -> dict:
         bet=Sum('bet_amount'),
         won=Sum('win_amount'),
     )
-    casino_pl = float((rounds['won'] or 0) - (rounds['bet'] or 0))
-
-    sports_pl = 0.0
-    try:
-        agg = SportBet.objects.filter(
-            user_id=user_id, status__in=SportBet.SETTLED_STATUSES
-        ).aggregate(pl=Sum('profit_loss'))
-        # Stored house-signed, so the player's result is its negative.
-        sports_pl = -float(agg['pl'] or 0)
-    except Exception:
-        sports_pl = 0.0
+    play_pl = float((rounds['won'] or 0) - (rounds['bet'] or 0))
 
     bonus_given = float(
         UserBonus.objects.filter(user_id=user_id).aggregate(t=Sum('amount'))['t'] or 0
     )
-    gross_profit = casino_pl + sports_pl
+    gross_profit = play_pl
+    login_rows = file_log_store.records(
+        file_log_store.LOGIN_HISTORY,
+        predicate=lambda row: row.get('user_id') == user_id,
+        newest_first=True,
+    )
 
     return {
         'deposit_amount': float(money['deposits'] or 0),
@@ -2721,13 +4104,8 @@ def _player_financials(user_id: int) -> dict:
             .distinct()
             .count()
         ),
-        'visits': LoginHistory.objects.filter(user_id=user_id).count(),
-        'last_logged_ip': (
-            LoginHistory.objects.filter(user_id=user_id)
-            .order_by('-created_at')
-            .values_list('ip_address', flat=True)
-            .first()
-        ),
+        'visits': len(login_rows),
+        'last_logged_ip': login_rows[0].get('ip_address') if login_rows else None,
     }
 
 
@@ -2736,6 +4114,11 @@ def get_user_full_detail(user_id: int) -> dict:
     game statistics, bonuses, the cashier tables and the sportsbook bet history."""
     detail = get_user_detail(user_id)
     detail.update(_player_financials(user_id))
+    # Real + bonus less holds — the balance bet history shows, which a manual
+    # round result's preview counts from.
+    detail['wallet_balance'] = float(
+        WalletRepository.playable(WalletRepository.get(user_id))
+    )
 
     real_stats, fun_stats = _game_statistics(user_id)
     detail['game_stats_real'] = real_stats
@@ -2746,9 +4129,9 @@ def get_user_full_detail(user_id: int) -> dict:
     deposits, withdrawals, history = _cashier_rows(user_id)
     detail['deposits'] = deposits
     detail['withdrawals'] = withdrawals
-    detail['transaction_history'] = history
+    detail['transaction_history'] = [r for r in history if not r['folded']]
 
-    detail['sport_bets'] = _sport_bet_rows(user_id)
+    detail['sports_bets'] = _sports_round_rows(user_id)
 
     # Kept for callers that already read these two keys (the older popup and
     # the agent panel), so widening the payload stays backwards compatible.
@@ -2810,13 +4193,12 @@ def find_duplicate_accounts(user_id: int) -> list[dict]:
     ips = set()
     if user.signup_ip:
         ips.add(user.signup_ip)
-    ips.update(
-        LoginHistory.objects.filter(user_id=user_id)
-        .exclude(ip_address__isnull=True)
-        .exclude(ip_address='')
-        .values_list('ip_address', flat=True)
-        .distinct()[:20]
+    login_rows = file_log_store.records(
+        file_log_store.LOGIN_HISTORY,
+        predicate=lambda row: row.get('user_id') == user_id and bool(row.get('ip_address')),
+        newest_first=True,
     )
+    ips.update(row.get('ip_address') for row in login_rows[:20])
 
     matched: dict[int, set] = {}
 
@@ -2831,12 +4213,14 @@ def find_duplicate_accounts(user_id: int) -> list[dict]:
             .values_list('id', flat=True)
         ):
             _mark(uid, 'signup IP')
-        for uid in (
-            LoginHistory.objects.filter(ip_address__in=ips)
-            .exclude(user_id=user_id)
-            .values_list('user_id', flat=True)
-            .distinct()
-        ):
+        for uid in {
+            row.get('user_id') for row in file_log_store.records(
+                file_log_store.LOGIN_HISTORY,
+                predicate=lambda row: (
+                    row.get('ip_address') in ips and row.get('user_id') != user_id
+                ),
+            ) if row.get('user_id')
+        }:
             _mark(uid, 'login IP')
 
     if user.phone:
@@ -2881,7 +4265,7 @@ def get_dashboard_tables(days: int = 7, top_n: int = 10) -> dict:
     """The six breakdown tables on the dashboard: daily deposit/withdrawal/
     signup rollups for the last `days`, plus today's top-`top_n` player leaderboards."""
     now = timezone.now()
-    today = now.date()
+    today = timezone.localdate(now)
     since = today - timedelta(days=days - 1)
 
     def _daily_money(tx_type):
@@ -2920,7 +4304,7 @@ def get_dashboard_tables(days: int = 7, top_n: int = 10) -> dict:
     signup_rows = (
         User.objects.filter(
             role=User.Role.USER,
-            usersetting__is_demo=False,
+            **player_scope(),
             created_at__date__gte=since,
         )
         .annotate(day=TruncDate('created_at'))

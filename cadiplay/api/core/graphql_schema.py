@@ -7,7 +7,6 @@ from strawberry.types import Info
 
 from core import services
 from core.models import Transaction, User, UserSetting
-from core.money import present_currency
 
 
 @strawberry.type
@@ -138,9 +137,16 @@ def _get_auth(info: Info):
     """Resolve the request's auth, rejecting a token superseded by a newer
     login elsewhere (see core/middleware.py:require_auth — this mirrors that
     check for the GraphQL surface, which bypasses the REST decorator). Players
-    only — admins may hold several concurrent sessions."""
+    only: a superseded admin token never reaches here, because
+    JWTAuthenticationMiddleware leaves ``request.auth`` empty for it.
+
+    Other roles get no identity here. Their ``sub`` is an id in their own table
+    (affiliates, agents, affiliate_managers), and the resolvers below read it as
+    a ``users.id``, so it would open the player who happens to share that number."""
     request = info.context.request
     auth = getattr(request, 'auth', None)
+    if auth and auth.role not in ('user', 'admin'):
+        return None
     if auth and auth.sid and auth.role == 'user':
         account = User.objects.filter(id=auth.sub).only('active_session_id').first()
         if not account or (
@@ -167,7 +173,7 @@ class Query:
             full_name=user.full_name,
             phone=user.phone,
             account_status=user.account_status,
-            currency=present_currency(prefs.currency if prefs else None),
+            currency=prefs.currency if prefs else 'INR',
             website_language=prefs.website_language if prefs else 'en',
             country_code=user.country_code,
             state=user.state,

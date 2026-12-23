@@ -3,10 +3,10 @@
 import ReportShell from '../../_components/ReportShell';
 import SimpleTable from '../../_components/SimpleTable';
 import { PLAYER_FIELD } from '../../_components/reportFilters';
-import { fmtDateTime, label, money, num } from '../../../../lib/format';
+import { fmtDateTimeIst, label, money, num } from '../../../../lib/format';
 
 const COLUMNS = [
-  { key: 'date', label: 'Date', render: (row) => fmtDateTime(row.date) },
+  { key: 'date', label: 'Date', render: (row) => fmtDateTimeIst(row.date) },
   { key: 'player', label: 'Player', render: (row) => row.player },
   {
     key: 'type',
@@ -69,7 +69,7 @@ export default function TransactionsReportPage() {
           noun="transaction"
           footer={
             <>
-              <td colSpan={3}>
+              <td colSpan={4}>
                 Grand Total — {num(data?.grandTotal?.depositCount)} deposits,{' '}
                 {num(data?.grandTotal?.withdrawalCount)} withdrawals
               </td>

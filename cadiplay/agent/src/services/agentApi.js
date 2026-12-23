@@ -2,7 +2,7 @@ import { API_URL } from './tenant';
 
 // Session storage for the agent panel.
 //
-// Mirrors cadiplay/affiliate's affiliateApi.js deliberately — that pattern is
+// Mirrors dollara/affiliate's affiliateApi.js deliberately — that pattern is
 // already proven against this API. The keys are namespaced so an agent session,
 // an affiliate session and an admin session can coexist in one browser without
 // overwriting each other.

@@ -7,6 +7,9 @@
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:5000';
 
+// Where managers sign in, shown beside the login details staff hand over.
+export const AFFILIATE_MANAGER_URL = process.env.NEXT_PUBLIC_AFFILIATE_MANAGER_URL ?? '';
+
 // Branding for this product (authored in Super Admin, delivered to the product
 // API over the control plane and served here with no tenant argument).
 export async function fetchBranding() {

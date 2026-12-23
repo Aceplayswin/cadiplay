@@ -1,7 +1,7 @@
 """Models for the backoffice-parity tables added in migration 009.
 
 These back the reference backoffice screens that had no store on this platform:
-staff groups/permissions, mailing and the cashier system. Player-facing tables
+staff groups/permissions and the cashier system. Player-facing tables
 stay in core.models; this module holds only what the management console owns.
 """
 
@@ -40,51 +40,6 @@ class StaffGroupPermission(models.Model):
     class Meta:
         db_table = 'staff_group_permissions'
         unique_together = (('group', 'module', 'permission'),)
-
-
-class MailTemplate(models.Model):
-    class Channel(models.TextChoices):
-        EMAIL = 'email', 'Email'
-        SMS = 'sms', 'SMS'
-        BOTH = 'both', 'Both'
-
-    id = models.BigAutoField(primary_key=True)
-    name = models.CharField(max_length=120)
-    subject = models.CharField(max_length=255, null=True, blank=True)
-    channel = models.CharField(
-        max_length=10, choices=Channel.choices, default=Channel.EMAIL
-    )
-    language = models.CharField(max_length=10, default='en')
-    body = models.TextField(null=True, blank=True)
-    # Trigger that fires this template, e.g. 'signup', 'deposit_success'.
-    event_key = models.CharField(max_length=60, null=True, blank=True)
-    is_active = models.BooleanField(default=True)
-    created_by = models.BigIntegerField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = 'mail_templates'
-
-
-class MailConfiguration(models.Model):
-    """Key/value behind the Casino and Email_SMS configuration screens."""
-
-    class Scope(models.TextChoices):
-        CASINO = 'casino', 'Casino'
-        EMAIL_SMS = 'email_sms', 'Email/SMS'
-
-    id = models.BigAutoField(primary_key=True)
-    scope = models.CharField(max_length=20, choices=Scope.choices)
-    config_key = models.CharField(max_length=80)
-    config_value = models.TextField(null=True, blank=True)
-    updated_by = models.BigIntegerField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = 'mail_configurations'
-        unique_together = (('scope', 'config_key'),)
 
 
 class PaymentMethod(models.Model):
@@ -142,27 +97,6 @@ class PaymentProvider(models.Model):
         db_table = 'payment_providers'
 
 
-class PaymentProviderMethod(models.Model):
-    """Which methods a provider processes, and its fee for each."""
-
-    id = models.BigAutoField(primary_key=True)
-    provider = models.ForeignKey(
-        PaymentProvider, on_delete=models.CASCADE, db_column='provider_id',
-        related_name='methods',
-    )
-    method = models.ForeignKey(
-        PaymentMethod, on_delete=models.CASCADE, db_column='method_id'
-    )
-    fee_percent = models.DecimalField(max_digits=6, decimal_places=3, default=0)
-    fee_fixed = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = 'payment_provider_methods'
-        unique_together = (('provider', 'method'),)
-
-
 class PaymentBinRule(models.Model):
     """Routes or blocks a card BIN range."""
 
@@ -215,47 +149,6 @@ class PaymentFrontendRule(models.Model):
         db_table = 'payment_frontend_rules'
 
 
-class CashierQueueItem(models.Model):
-    """Decline Queue and Profile Upgrade Queue.
-
-    Both screens are identical apart from the label, so `queue_type` keeps them
-    in one table.
-    """
-
-    class QueueType(models.TextChoices):
-        DECLINE = 'decline', 'Decline'
-        PROFILE_UPGRADE = 'profile_upgrade', 'Profile Upgrade'
-
-    class Status(models.TextChoices):
-        PENDING = 'pending', 'Pending'
-        APPROVED = 'approved', 'Approved'
-        REJECTED = 'rejected', 'Rejected'
-
-    id = models.BigAutoField(primary_key=True)
-    queue_type = models.CharField(max_length=20, choices=QueueType.choices)
-    user = models.ForeignKey(
-        User, on_delete=models.CASCADE, null=True, blank=True, db_column='user_id'
-    )
-    transaction_id = models.BigIntegerField(null=True, blank=True)
-    amount = models.DecimalField(
-        max_digits=18, decimal_places=2, null=True, blank=True
-    )
-    currency = models.CharField(max_length=10, default='USD')
-    reason = models.CharField(max_length=255, null=True, blank=True)
-    status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.PENDING
-    )
-    assigned_to = models.BigIntegerField(null=True, blank=True)
-    resolved_by = models.BigIntegerField(null=True, blank=True)
-    resolved_at = models.DateTimeField(null=True, blank=True)
-    notes = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = 'cashier_queue_items'
-
-
 class BlockedIp(models.Model):
     """Pre-existing table; modelled here because migration 009 extended it."""
 
@@ -281,7 +174,7 @@ class BlockedIp(models.Model):
 
 
 class LoginHistory(models.Model):
-    """Pre-existing table; backs the Player Login Report and Players Online."""
+    """Compatibility shape for archived login_history.log records."""
 
     id = models.BigAutoField(primary_key=True)
     user_id = models.BigIntegerField(null=True, blank=True)
@@ -295,6 +188,7 @@ class LoginHistory(models.Model):
 
     class Meta:
         db_table = 'login_history'
+        managed = False
 
 
 class BonusExcludedAffiliate(models.Model):

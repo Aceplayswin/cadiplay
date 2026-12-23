@@ -8,6 +8,14 @@ import { useAffiliateData } from '../../../../hooks/useAffiliateData';
 import { DataState } from '../../../../components/ui/DataState';
 import { toast } from '../../../../lib/toast';
 import TwoFactorModal from './_components/TwoFactorModal';
+import { CodeAndWebsite, KycSection } from '../../../../components/plus/ProfileExtras';
+
+// The API accepts any IANA name; these are the zones partners most often ask for.
+const TIMEZONES = [
+  'Asia/Kolkata', 'UTC', 'Asia/Dubai', 'Asia/Singapore', 'Asia/Dhaka', 'Asia/Karachi',
+  'Asia/Kathmandu', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles',
+  'Australia/Sydney',
+];
 
 /**
  * Account settings.
@@ -40,7 +48,7 @@ export default function ProfileSettingsPage() {
         contactEmail: data.email || '',
         contactPhone: data.phone || '',
         timezone: data.timezone || 'Asia/Kolkata',
-        currency: data.currency === 'USD' ? 'USDT' : (data.currency || 'USDT'),
+        currency: data.currency || 'INR',
         notificationPreferences: data.notification_prefs || {
           referrals: true,
           deposits: true,
@@ -177,6 +185,9 @@ export default function ProfileSettingsPage() {
 
 
       <DataState loading={loading && !form} error={error} onRetry={reload}>
+      <div className="mb-4">
+        <CodeAndWebsite />
+      </div>
       <div className="grid gap-4 lg:grid-cols-2">
 
         {/* company / contact */}
@@ -235,8 +246,8 @@ export default function ProfileSettingsPage() {
                 disabled={!editing}
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
               >
-                <option>Asia/Kolkata</option>
-                <option>UTC</option>
+                {TIMEZONES.concat(TIMEZONES.includes(profile.timezone) || !profile.timezone ? [] : [profile.timezone])
+                  .map((zone) => <option key={zone}>{zone}</option>)}
               </select>
 
               {/* Currency is set by the programme, not the partner — the update
@@ -248,7 +259,7 @@ export default function ProfileSettingsPage() {
                 title="Commission is paid in the programme currency"
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-brand-500/20 disabled:opacity-70"
               >
-                <option>USDT</option>
+                <option>INR</option>
               </select>
             </div>
 
@@ -408,6 +419,11 @@ export default function ProfileSettingsPage() {
             </div>
           </div>
         </section>
+
+        {/* KYC — status, reviewer notes and re-upload, available after onboarding too */}
+        <div className="lg:col-span-2">
+          <KycSection />
+        </div>
 
 
         {/* 2fa confirm modal */}

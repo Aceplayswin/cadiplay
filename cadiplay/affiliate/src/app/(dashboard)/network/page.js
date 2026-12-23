@@ -1,12 +1,16 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { GitBranch, Search, Plus } from 'lucide-react';
+import { GitBranch, Search, Plus, HelpCircle } from 'lucide-react';
 import { useAffiliateData } from '../../../hooks/useAffiliateData';
 import { DataState } from '../../../components/ui/DataState';
 import OverrideSummary from './_components/OverrideSummary';
 import SubAffiliateTable from './_components/SubAffiliateTable';
 import InviteSubModal from './_components/InviteSubModal';
+import NetworkTools, { NetworkGuideModal } from '../../../components/plus/NetworkTools';
+import { Chip } from '../../../components/plus/ui';
+
+const STATUS_FILTERS = [['all', 'All'], ['approved', 'Active'], ['pending', 'Pending'], ['suspended', 'Suspended']];
 
 
 
@@ -16,6 +20,8 @@ export default function NetworkPage() {
   const [search, setSearch] = useState('');
   const [applied, setApplied] = useState('');
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('all');
 
   useEffect(() => {
     const timer = setTimeout(() => setApplied(search.trim()), 300);
@@ -27,7 +33,8 @@ export default function NetworkPage() {
     [applied],
   );
 
-  const subs = data?.records ?? [];
+  const allSubs = data?.records ?? [];
+  const subs = statusFilter === 'all' ? allSubs : allSubs.filter((s) => s.status === statusFilter);
   const summary = data?.summary;
 
 
@@ -53,6 +60,14 @@ export default function NetworkPage() {
 
           </p>
         </div>
+        <div className="flex gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => setShowGuide(true)}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold text-sm hover:bg-slate-50 dark:hover:bg-slate-800 transition-all"
+        >
+          <HelpCircle className="w-4 h-4" /> How it works
+        </button>
         <button
           onClick={() => setShowInviteModal(true)}
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-brand-400 to-brand-600 text-black font-bold text-sm shadow-sm hover:shadow-md hover:brightness-105 transition-all shrink-0"
@@ -64,6 +79,7 @@ export default function NetworkPage() {
 
 
         </button>
+        </div>
       </div>
 
 
@@ -73,6 +89,9 @@ export default function NetworkPage() {
 
       {/* Overview stats */}
       <OverrideSummary summary={summary} loading={loading} />
+
+      {/* Recruitment link and override calculator */}
+      <NetworkTools />
 
 
 
@@ -94,6 +113,19 @@ export default function NetworkPage() {
 
         </div>
 
+        <div className="flex flex-wrap gap-1">
+          {STATUS_FILTERS.map(([key, text]) => (
+            <Chip
+              key={key}
+              active={statusFilter === key}
+              onClick={() => setStatusFilter(key)}
+              count={key === 'all' ? allSubs.length : allSubs.filter((s) => s.status === key).length}
+            >
+              {text}
+            </Chip>
+          ))}
+        </div>
+
       </div>
 
       {/* Network Tree/Table */}
@@ -102,7 +134,7 @@ export default function NetworkPage() {
         error={error}
         onRetry={reload}
         empty={!subs.length}
-        emptyTitle={applied ? 'No sub-affiliates match that search' : 'No sub-affiliates yet'}
+        emptyTitle={applied || statusFilter !== 'all' ? 'No sub-affiliates match these filters' : 'No sub-affiliates yet'}
         emptyHint={applied
           ? 'Try a different name or partner code.'
           : 'Invite a partner to build your network — you earn an override on what they generate.'}
@@ -118,6 +150,8 @@ export default function NetworkPage() {
       {showInviteModal && (
         <InviteSubModal onClose={() => setShowInviteModal(false)} />
       )}
+
+      {showGuide && <NetworkGuideModal onClose={() => setShowGuide(false)} />}
 
       
     </div>

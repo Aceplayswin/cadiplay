@@ -3,7 +3,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { formatAmountNumber } from '@/lib/money';
 import {
   Home,
   Trophy,
@@ -112,8 +111,10 @@ export function Header() {
     if (!searchTouched.current) return undefined;
     const timer = setTimeout(() => {
       const term = search.trim();
-      const target = term ? `/games/all?q=${encodeURIComponent(term)}` : '/games/all';
-      router.push(target);
+      const onHome = window.location.pathname === '/';
+      const target = term ? `/?q=${encodeURIComponent(term)}` : '/';
+      if (onHome) router.replace(target);
+      else if (term) router.push(target);
     }, 300);
     return () => clearTimeout(timer);
   }, [search, router]);
@@ -252,13 +253,13 @@ export function Header() {
                 !token
                   ? 'Sign in'
                   : heldForWithdrawal > 0
-                    ? `View wallet — USDT ${formatAmountNumber(heldForWithdrawal)} on hold for a pending withdrawal`
+                    ? `View wallet — ₹${Number(heldForWithdrawal).toLocaleString('en-IN')} on hold for a pending withdrawal`
                     : 'View wallet'
               }
             >
               <Wallet className="h-4 w-4 text-brand-400" />
               <span className="text-sm font-bold text-app-fg">
-                USDT {formatAmountNumber(balance, { minimumFractionDigits: 2 })}
+                ₹{Number(balance).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </Link>
             <Link

@@ -1,13 +1,18 @@
 'use client';
 
 import { useState } from 'react';
-import { Archive, Copy, Check, Link2, QrCode, Search } from 'lucide-react';
+import { Archive, Copy, Check, ExternalLink, Link2, QrCode, Search } from 'lucide-react';
+import { useAffiliate } from '../../../../context/AffiliateContext';
 import { affiliateApi } from '../../../../services/affiliateApi';
 import { DataState } from '../../../../components/ui/DataState';
 import { confirmDialog, toast } from '../../../../lib/toast';
-import { usd, num } from '../../../../lib/format';
+import { inr, num } from '../../../../lib/format';
 
 export default function LinkDirectoryTab({ links, loading, error, onReload, onShowQr }) {
+  const { me } = useAffiliate();
+  // Opens the landing page the link sends players to. It deliberately skips the
+  // tracking redirect, so checking a link never adds a click to its stats.
+  const previewUrl = (link) => `${me?.web_url ?? ''}${link.target_path || '/'}`;
   const [search, setSearch] = useState('');
   const [copiedId, setCopiedId] = useState(null);
   const [busyId, setBusyId] = useState(null);
@@ -137,7 +142,7 @@ export default function LinkDirectoryTab({ links, loading, error, onReload, onSh
                     <td className="p-4">
                       <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/20 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold border border-emerald-100 dark:border-emerald-900/30">{convRate}%</span>
                     </td>
-                    <td className="p-4 font-bold text-brand-600 dark:text-brand-400 font-display">{usd(link.commission)}</td>
+                    <td className="p-4 font-bold text-brand-600 dark:text-brand-400 font-display">{inr(link.commission)}</td>
                    
                     <td className="p-4 text-right">
                       <div className="flex justify-end gap-1.5">
@@ -155,6 +160,16 @@ export default function LinkDirectoryTab({ links, loading, error, onReload, onSh
                           {copiedId === link.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         </button>
 
+
+                        <a
+                          href={previewUrl(link)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="w-7 h-7 rounded-lg border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-600 hover:text-slate-800 dark:hover:text-slate-200 flex items-center justify-center transition-all"
+                          title="Preview landing page (does not count a click)"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
 
                         <button
                           onClick={() => onShowQr(link)}

@@ -18,6 +18,13 @@ from django.db import DEFAULT_DB_ALIAS, transaction
 
 _state = threading.local()
 
+# The two data environments this instance serves. ``live`` is the product's own
+# feature database (``default``); ``demo`` is a separate MySQL database with the
+# same schema that holds every demo player and everything they do (see
+# ``core/demo_environment.py``). A request is routed to exactly one of them.
+LIVE_DB_ALIAS = DEFAULT_DB_ALIAS
+DEMO_DB_ALIAS = 'demo'
+
 
 def tenant_db_alias_for(tenant_id) -> str:
     """Stable Django connection alias for a product (keyed by its id)."""
@@ -46,6 +53,32 @@ def get_current_db() -> str | None:
     control-plane requests and management commands keep working.
     """
     return getattr(_state, 'db_alias', None)
+
+
+def set_current_db(db_alias: str | None) -> None:
+    """Point this thread's ORM traffic at ``db_alias`` (``None`` = live)."""
+    _state.db_alias = db_alias
+
+
+def is_demo_db() -> bool:
+    """Whether this thread is currently working on the demo database."""
+    return get_current_db() == DEMO_DB_ALIAS
+
+
+@contextmanager
+def use_db(db_alias: str | None):
+    """Run a block against one database, then restore the previous one.
+
+    ``use_db(DEMO_DB_ALIAS)`` is how code outside a demo request (a callback
+    from the demo game agency, a management command) does demo work; the
+    router and :func:`tenant_atomic` both follow it.
+    """
+    previous = get_current_db()
+    set_current_db(db_alias)
+    try:
+        yield
+    finally:
+        set_current_db(previous)
 
 
 @contextmanager

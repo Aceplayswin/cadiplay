@@ -77,7 +77,5 @@ def verify_incoming(*, public_pem: str, method: str, path: str, headers,
     # pairs for SIGNATURE_MAX_SKEW_SECONDS. The timestamp window above bounds the
     # exposure; a nonce store would close it. Left out here to match the reference
     # contract and because dollara's cache is per-process (not shared across
-    # workers). The affiliate contract, which is a lower-trust externally
-    # distributed surface, does implement one — see core/affiliate_auth.py, which
-    # persists nonces in a table precisely because the cache cannot be trusted.
+    # workers).
     return key_id

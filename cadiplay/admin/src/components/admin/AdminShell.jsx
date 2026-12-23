@@ -10,17 +10,33 @@ import {
   Receipt,
   ArrowDownToLine,
   ArrowUpFromLine,
+  ArrowRightLeft,
   Gamepad2,
   Building2,
-  Layers,
+  Shapes,
   Gift,
   Settings,
+  Settings2,
   ShieldCheck,
+  ShieldAlert,
+  Ban,
+  Radio,
+  Megaphone,
+  GalleryHorizontal,
+  UserPlus,
+  UserCog,
+  UserCheck,
+  FileUser,
+  Handshake,
+  HandCoins,
+  BadgeCheck,
+  Scale,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   X,
   Search,
-  ExternalLink,
   Sparkles,
   Inbox,
   ChevronUp,
@@ -29,6 +45,7 @@ import {
   ChevronLeft,
   ChevronRight,
   SlidersHorizontal,
+  Check,
   Loader2,
   AlertTriangle,
   RefreshCw,
@@ -36,101 +53,182 @@ import {
   UploadCloud,
   History,
   FileSpreadsheet,
+  DatabaseBackup,
   HelpCircle,
   CreditCard,
   Network,
   Wallet,
   ScrollText,
   Share2,
+  Circle,
+  Hash,
+  Info,
+  Calendar,
+  List,
+  CircleDollarSign,
+  FileText,
+  Trophy,
+  TrendingUp,
+  TrendingDown,
+  FlaskConical,
+  Database,
 } from 'lucide-react';
 import Swal from 'sweetalert2';
-import { adminApi, adminUploadImage, clearAdminToken, getAdminRole, getAdminToken } from '@/services/adminApi';
+import {
+  DEMO_BASE,
+  adminApi,
+  adminUploadImage,
+  clearAdminToken,
+  getAdminRole,
+  getAdminToken,
+  isDemoPath,
+} from '@/services/adminApi';
 import { useBranding } from '@/hooks/useBranding';
+import { canView } from '@/components/admin/access';
+import NotificationBell from '@/components/admin/NotificationBell';
+import {
+  NOTIFICATION_MODULES,
+  stopAdminNotifications,
+  useAdminNotifications,
+} from '@/services/adminNotifications';
 
-// The player-facing site lives in a separate app; "View site" links out to it.
-const WEB_URL = process.env.NEXT_PUBLIC_WEB_URL ?? 'http://localhost:3000';
 
 const NAV_GROUPS = [
   {
     label: 'Overview',
-    items: [{ href: '/', label: 'Dashboard', icon: LayoutDashboard, exact: true }],
+    items: [{ href: '/', label: 'Dashboard', icon: LayoutDashboard, exact: true, module: 'dashboard' }],
   },
   {
     label: 'Players',
     items: [
-      { href: '/users', label: 'Users', icon: Users },
-      { href: '/players/online', label: 'Players Online', icon: Users },
-      { href: '/bet-history', label: 'Bet History', icon: History },
-    ],
-  },
-  {
-    label: 'Risk',
-    items: [
-      { href: '/players/blocked-ip', label: 'Blocked IP', icon: ShieldCheck },
-    ],
-  },
-  {
-    label: 'Cashier',
-    items: [
-      { href: '/cashier/methods', label: 'Payment Methods', icon: CreditCard },
+      { href: '/users', label: 'Users', icon: Users, module: 'users' },
+      { href: '/players/online', label: 'Players Online', icon: Radio, module: 'players_online' },
+      { href: '/bet-history', label: 'Bet History', icon: History, module: 'bet_history' },
+      { href: '/players/blocked-ip', label: 'Blocked IP', icon: Ban, module: 'blocked_ip' },
+
     ],
   },
   {
     label: 'Finance',
     items: [
-      { href: '/transactions', label: 'Transactions', icon: Receipt },
-      { href: '/deposits', label: 'Deposits', icon: ArrowDownToLine },
-      { href: '/withdrawals', label: 'Withdrawals', icon: ArrowUpFromLine },
-      { href: '/bonuses', label: 'Bonuses', icon: Gift },
-    ],
-  },
-  {
-    label: 'Content',
-    items: [
-      { href: '/banners', label: 'Banners', icon: ImageIcon },
-      { href: '/promotions', label: 'Promotions', icon: Sparkles },
-      { href: '/faqs', label: 'FAQs', icon: HelpCircle },
-      { href: '/social-links', label: 'Social Links', icon: Share2 },
-    ],
-  },
-  {
-    label: 'Catalog',
-    items: [
-      { href: '/providers', label: 'Providers', icon: Building2 },
-      { href: '/categories', label: 'Category', icon: Layers },
-      { href: '/games', label: 'Games', icon: Gamepad2 },
-      { href: '/games/sort-order', label: 'Sort by Web', icon: SlidersHorizontal },
+      { href: '/transactions', label: 'Transactions', icon: ArrowRightLeft, module: 'transactions' },
+      { href: '/deposits', label: 'Deposits', icon: ArrowDownToLine, module: 'deposits', counter: 'deposit' },
+      { href: '/withdrawals', label: 'Withdrawals', icon: ArrowUpFromLine, module: 'withdrawals', counter: 'withdrawal' },
+      { href: '/bonuses', label: 'Bonuses', icon: Gift, module: 'bonuses' },
     ],
   },
   {
     label: 'Affiliates',
     items: [
-      { href: '/affiliates/applications', label: 'Applications', icon: Inbox },
-      { href: '/affiliates', label: 'Affiliate List', icon: Users, exact: true },
-      { href: '/affiliates/payouts', label: 'Payout Approvals', icon: CreditCard },
-      { href: '/affiliates/settings', label: 'Global Settings', icon: SlidersHorizontal },
-      { href: '/affiliates/audit', label: 'Fraud/Audit', icon: ShieldCheck },
+      { href: '/affiliates/applications', label: 'Applications', icon: UserPlus, module: 'affiliate_applications', counter: 'affiliate_application' },
+      { href: '/affiliates', label: 'Affiliate List', icon: Handshake, exact: true, module: 'affiliates' },
+      { href: '/affiliates/managers', label: 'Affiliate Managers', icon: UserCog, module: 'affiliate_managers' },
+      { href: '/affiliates/player-assignment', label: 'Player Assignment', icon: UserCheck, module: 'affiliate_player_assignment' },
+      { href: '/affiliates/payouts', label: 'Payout Approvals', icon: HandCoins, module: 'affiliate_payouts' },
+      { href: '/affiliates/commissions', label: 'Commission Approvals', icon: BadgeCheck, module: 'affiliate_commissions' },
+      { href: '/affiliates/verification', label: 'Commission Verification', icon: Scale, module: 'affiliate_commission_verification' },
+      { href: '/affiliates/settings', label: 'Global Settings', icon: SlidersHorizontal, module: 'affiliate_settings' },
+      { href: '/affiliates/audit', label: 'Fraud/Audit', icon: ShieldAlert, module: 'affiliate_audit' },
     ],
   },
   {
     label: 'Agents',
     items: [
-      { href: '/agents/applications', label: 'Applications', icon: Inbox },
-      { href: '/agents', label: 'Agent List', icon: Network, exact: true },
-      { href: '/agents/credit', label: 'Credit & Settlement', icon: Wallet },
-      { href: '/agents/settings', label: 'Global Settings', icon: SlidersHorizontal },
-      { href: '/agents/audit', label: 'Audit Log', icon: ScrollText },
+      { href: '/agents/applications', label: 'Applications', icon: FileUser, module: 'agent_applications', counter: 'agent_application' },
+      { href: '/agents', label: 'Agent List', icon: Network, exact: true, module: 'agents' },
+      { href: '/agents/credit', label: 'Credit & Settlement', icon: Wallet, module: 'agent_credit' },
+      { href: '/agents/settings', label: 'Global Settings', icon: Settings2, module: 'agent_settings' },
+      { href: '/agents/audit', label: 'Audit Log', icon: ScrollText, module: 'agent_audit' },
     ],
   },
   {
+    label: 'Catalog',
+    items: [
+      { href: '/providers', label: 'Providers', icon: Building2, module: 'providers' },
+      { href: '/categories', label: 'Category', icon: Shapes, module: 'categories' },
+      { href: '/games', label: 'Games', icon: Gamepad2, module: ['games', 'game_sort'] },
+    ],
+  },
+  {
+    label: 'Cashier',
+    items: [
+      { href: '/cashier/methods', label: 'Payment Methods', icon: CreditCard, module: 'cashier' },
+    ],
+  },
+  {
+    label: 'Content',
+    items: [
+      { href: '/banners', label: 'Banners', icon: GalleryHorizontal, module: 'banners' },
+      { href: '/promotions', label: 'Promotions', icon: Megaphone, module: 'promotions' },
+      { href: '/faqs', label: 'FAQs', icon: HelpCircle, module: 'faqs' },
+      { href: '/social-links', label: 'Social Links', icon: Share2, module: 'social_links' },
+    ],
+  },
+
+
+  {
     label: 'System',
     items: [
-      { href: '/reports', label: 'Reports', icon: FileSpreadsheet },
-      { href: '/settings', label: 'Settings', icon: Settings },
-      { href: '/staff', label: 'Manage Admin', icon: ShieldCheck },
+      { href: '/reports', label: 'Reports', icon: FileSpreadsheet, module: 'reports' },
+      { href: '/database', label: 'Database', icon: Database, module: 'database' },
+      { href: '/backups', label: 'Backups', icon: DatabaseBackup, module: 'backups' },
     ],
   },
 ];
+
+// Pages under /demo answer from the demo database (adminApi sends
+// X-Data-Env: demo there). Only what concerns demo players is offered: their
+// accounts, money and play. Catalog, content and settings are copied from live
+// and edited in the live console.
+const DEMO_NAV_GROUPS = [
+  {
+    label: 'Demo',
+    items: [
+      { href: `${DEMO_BASE}/dashboard`, label: 'Dashboard', icon: LayoutDashboard, module: 'demo' },
+    ],
+  },
+  {
+    label: 'Demo Players',
+    items: [
+      { href: `${DEMO_BASE}/users`, label: 'Users', icon: Users, module: 'demo' },
+      { href: `${DEMO_BASE}/players/online`, label: 'Players Online', icon: Radio, module: 'demo' },
+      { href: `${DEMO_BASE}/bet-history`, label: 'Bet History', icon: History, module: 'demo' },
+    ],
+  },
+  {
+    label: 'Demo Finance',
+    items: [
+      { href: `${DEMO_BASE}/transactions`, label: 'Transactions', icon: ArrowRightLeft, module: 'demo' },
+      { href: `${DEMO_BASE}/deposits`, label: 'Deposits', icon: ArrowDownToLine, module: 'demo' },
+      { href: `${DEMO_BASE}/withdrawals`, label: 'Withdrawals', icon: ArrowUpFromLine, module: 'demo' },
+      { href: `${DEMO_BASE}/bonuses`, label: 'Bonuses', icon: Gift, module: 'demo' },
+    ],
+  },
+  {
+    label: 'Demo Data',
+    items: [
+      { href: `${DEMO_BASE}/reports`, label: 'Reports', icon: FileSpreadsheet, module: 'demo' },
+      { href: `${DEMO_BASE}/database`, label: 'Database', icon: Database, module: 'demo' },
+    ],
+  },
+];
+
+function navGroupsFor(pathname) {
+  return isDemoPath(pathname) ? DEMO_NAV_GROUPS : NAV_GROUPS;
+}
+
+function navItemMatches(item, pathname) {
+  if (item.exact) return pathname === item.href;
+  return pathname === item.href || pathname.startsWith(`${item.href}/`);
+}
+
+/** The nav entry for this path, longest href first so /games/sort-order wins over /games. */
+function navItemForPath(pathname) {
+  const items = navGroupsFor(pathname).flatMap((group) => group.items);
+  return [...items]
+    .sort((a, b) => b.href.length - a.href.length)
+    .find((item) => navItemMatches(item, pathname));
+}
 
 /* ----------------------------- Feedback helpers ---------------------------- */
 
@@ -185,28 +283,80 @@ function isFullyVisible(el, container) {
   return item.top >= box.top && item.bottom <= box.bottom;
 }
 
-function NavLink({ href, label, icon: Icon, exact, onNavigate }) {
+// How many items a page still has to act on, shown as a pill on its link.
+function NavCount({ count, collapsed }) {
+  if (!(count > 0)) return null;
+  // Expanded: at the end of the row. Collapsed: on the icon's top-right corner.
+  const place = collapsed
+    ? 'absolute left-1/2 top-0.5 ml-1 h-4 min-w-[1rem] px-1 text-[9px] ring-2 ring-slate-900'
+    : 'ml-auto h-5 min-w-[1.25rem] px-1.5 text-[11px]';
+  return (
+    <span
+      className={`grid shrink-0 place-items-center rounded-full bg-rose-500 font-bold leading-none text-white ${place}`}
+    >
+      {count > 99 ? '99+' : count}
+      <span className="sr-only"> pending</span>
+    </span>
+  );
+}
+
+function NavLink({ href, label, icon: Icon, exact, onNavigate, collapsed = false, demo = false, count = 0 }) {
   const pathname = usePathname();
   const active = exact ? pathname === href : pathname.startsWith(href);
+  // Amber instead of indigo in the Demo section, so the two consoles never
+  // look alike.
+  const activeLink = demo ? 'bg-amber-500/10 text-white' : 'bg-indigo-500/10 text-white';
+  const activeBar = demo ? 'bg-amber-400' : 'bg-indigo-400';
+  const activeIcon = demo ? 'text-amber-400' : 'text-indigo-400';
+  // With the rail collapsed the label lives in a hover tooltip. The nav scrolls,
+  // which clips anything poking out sideways, so the tooltip is portalled to
+  // <body> and pinned beside the icon instead.
+  const [tip, setTip] = useState(null);
+  const showTip = (e) => {
+    if (!collapsed) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    setTip({ top: r.top + r.height / 2, left: r.right + 10 });
+  };
+  const hideTip = () => setTip(null);
   return (
-    <Link
-      href={href}
-      onClick={onNavigate}
-      data-active={active ? 'true' : undefined}
-      className={`group relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${active
-          ? 'bg-indigo-500/10 text-white'
-          : 'text-slate-400 hover:bg-slate-800/70 hover:text-white'
-        }`}
-    >
-      {active && (
-        <span className="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full bg-indigo-400" />
-      )}
-      <Icon
-        className={`h-[18px] w-[18px] shrink-0 transition ${active ? 'text-indigo-400' : 'text-slate-500 group-hover:text-slate-300'
+    <>
+      <Link
+        href={href}
+        onClick={onNavigate}
+        onMouseEnter={showTip}
+        onMouseLeave={hideTip}
+        onFocus={showTip}
+        onBlur={hideTip}
+        data-active={active ? 'true' : undefined}
+        className={`group relative flex items-center rounded-lg py-2 text-sm font-medium transition ${collapsed ? 'justify-center px-0' : 'gap-3 px-3'
+          } ${active
+            ? activeLink
+            : 'text-slate-400 hover:bg-slate-800/70 hover:text-white'
           }`}
-      />
-      {label}
-    </Link>
+      >
+        {active && (
+          <span className={`absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full ${activeBar}`} />
+        )}
+        <Icon
+          className={`h-[18px] w-[18px] shrink-0 transition ${active ? activeIcon : 'text-slate-500 group-hover:text-slate-300'
+            }`}
+        />
+        <span className={collapsed ? 'sr-only' : 'truncate'}>{label}</span>
+        <NavCount count={count} collapsed={collapsed} />
+      </Link>
+      {collapsed && tip &&
+        createPortal(
+          <span
+            role="tooltip"
+            style={{ top: tip.top, left: tip.left }}
+            className="pointer-events-none fixed z-[80] -translate-y-1/2 whitespace-nowrap rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-white shadow-lg shadow-black/40"
+          >
+            {label}
+            {count > 0 && <span className="font-medium text-rose-300"> · {count} pending</span>}
+          </span>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -226,7 +376,22 @@ function readNavScroll() {
   }
 }
 
-function SidebarContent({ onNavigate }) {
+// Collapsed (icon-only) rail on desktop. A preference rather than session state,
+// so it lives in localStorage and survives restarts as well as the remount every
+// navigation causes. The rail starts collapsed; it only opens for an operator
+// who has expanded it ('0' stored) and stays that way until they collapse it.
+const NAV_COLLAPSED_KEY = 'adminNavCollapsed';
+
+function readNavCollapsed() {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.localStorage.getItem(NAV_COLLAPSED_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function SidebarContent({ onNavigate, access, collapsed = false }) {
   const branding = useBranding();
   const brandName = branding.product_name;
   const navRef = useRef(null);
@@ -255,67 +420,273 @@ function SidebarContent({ onNavigate }) {
     }
   }, []);
 
+  const demo = isDemoPath(pathname);
+  // Pending counts are live data, so the Demo section's links carry none.
+  const { pending } = useAdminNotifications();
+  const countFor = (item) => (!demo && item.counter ? pending?.[item.counter] ?? 0 : 0);
+  const groups = navGroupsFor(pathname).map((group) => ({
+    ...group,
+    items: group.items.filter((item) => canView(access, item.module)),
+  })).filter((group) => group.items.length);
+
   return (
     <>
       <Link
-        href="/"
+        href={demo ? `${DEMO_BASE}/dashboard` : '/'}
         onClick={onNavigate}
-        className="flex shrink-0 items-center gap-3 border-b border-slate-800 px-5 py-[1.15rem]"
+        title={collapsed ? brandName : undefined}
+        className={`flex h-16 shrink-0 items-center border-b border-slate-800 ${collapsed ? 'justify-center px-0' : 'gap-2.5 px-4'
+          }`}
       >
         {branding.logo_url ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={branding.logo_url} alt={brandName} className="h-9 w-9 rounded-lg object-contain" />
+          <img src={branding.logo_url} alt={brandName} className="h-7 w-7 shrink-0 rounded-md object-contain" />
         ) : (
-          <span className="grid h-9 w-9 place-items-center rounded-lg bg-indigo-600">
-            <Sparkles className="h-5 w-5 text-white" strokeWidth={2.5} />
+          <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-indigo-600">
+            <Sparkles className="h-4 w-4 text-white" strokeWidth={2.5} />
           </span>
         )}
-        <span>
-          <span className="block font-display text-base font-bold leading-none text-white">
-            {branding.product_name}
+        {!collapsed && (
+          <span className="min-w-0">
+            <span className="block truncate font-display text-sm font-bold leading-none text-white">
+              {branding.product_name}
+            </span>
+            <span
+              className={`whitespace-nowrap text-[0.55rem] font-semibold uppercase tracking-[0.16em] ${demo ? 'text-amber-400' : 'text-slate-500'
+                }`}
+            >
+              {demo ? 'Demo Console' : 'Admin Console'}
+            </span>
           </span>
-          <span className="text-[0.6rem] font-semibold uppercase tracking-[0.2em] text-slate-500">
-            Admin Console
-          </span>
-        </span>
+        )}
       </Link>
 
       <nav
         ref={navRef}
         onScroll={rememberScroll}
-        className="flex-1 space-y-6 overflow-y-auto px-3 py-5 scrollbar-hide"
+        className={`flex-1 overflow-y-auto py-5 scrollbar-hide ${collapsed ? 'space-y-3 px-2' : 'space-y-6 px-3'}`}
       >
-        {NAV_GROUPS.map((group) => (
+        {groups.map((group, i) => (
           <div key={group.label}>
-            <p className="px-3 pb-2 text-[0.6rem] font-semibold uppercase tracking-[0.18em] text-slate-600">
-              {group.label}
-            </p>
+            {/* Icon-only rail: a short rule stands in for the group heading. */}
+            {collapsed ? (
+              i > 0 && <div className="mx-auto mb-3 h-px w-8 bg-slate-800" />
+            ) : (
+              <p className="whitespace-nowrap px-3 pb-2 text-[0.6rem] font-semibold uppercase tracking-[0.18em] text-slate-600">
+                {group.label}
+              </p>
+            )}
             <div className="space-y-0.5">
               {group.items.map((item) => (
-                <NavLink key={item.href} {...item} onNavigate={onNavigate} />
+                <NavLink
+                  key={item.href}
+                  {...item}
+                  count={countFor(item)}
+                  collapsed={collapsed}
+                  demo={demo}
+                  onNavigate={onNavigate}
+                />
               ))}
             </div>
           </div>
         ))}
       </nav>
+
+      {demo && (
+        <div className={`shrink-0 border-t border-slate-800 ${collapsed ? 'p-2' : 'p-3'}`}>
+          <Link
+            href="/"
+            onClick={onNavigate}
+            title="Back to the live console"
+            className={`flex items-center rounded-lg border border-slate-700 py-2 text-xs font-semibold text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white ${collapsed ? 'justify-center px-0' : 'gap-2 px-3'
+              }`}
+          >
+            <ChevronLeft className="h-4 w-4 shrink-0" />
+            <span className={collapsed ? 'sr-only' : ''}>Back to live console</span>
+          </Link>
+        </div>
+      )}
     </>
   );
 }
 
-export function AdminShell({ children, title, subtitle, actions }) {
-  const router = useRouter();
-  const [ready, setReady] = useState(false);
-  const [role, setRole] = useState('');
-  const [mobileOpen, setMobileOpen] = useState(false);
+/** Live | Demo switch in the top bar. Each side opens that console's home. */
+function EnvironmentSwitch({ demo }) {
+  const base = 'flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition';
+  return (
+    <div
+      role="group"
+      aria-label="Data environment"
+      className="hidden items-center rounded-lg border border-slate-700 bg-slate-900 p-0.5 md:flex"
+    >
+      <Link
+        href="/"
+        aria-current={!demo ? 'page' : undefined}
+        className={`${base} ${!demo ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'}`}
+      >
+        <Database className="h-3.5 w-3.5" /> Live
+      </Link>
+      <Link
+        href={`${DEMO_BASE}/dashboard`}
+        aria-current={demo ? 'page' : undefined}
+        className={`${base} ${demo ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'}`}
+      >
+        <FlaskConical className="h-3.5 w-3.5" /> Demo
+      </Link>
+    </div>
+  );
+}
+
+/** Pinned under the top bar on every Demo page. */
+function DemoBanner() {
+  return (
+    <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200 sm:px-6">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <FlaskConical className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+        <span className="font-bold uppercase tracking-wider text-amber-300">Demo environment</span>
+        <span className="text-amber-200/80">
+          Separate database: only demo players and their play, money and bonuses. Nothing here
+          touches real players, balances or reports.
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// Account chip in the top bar: opens a menu with Settings and Sign out.
+function AccountMenu({ roleLabel, showSettings, onLogout }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
 
   useEffect(() => {
-    if (!getAdminToken()) {
+    if (!open) return undefined;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => e.key === 'Escape' && setOpen(false);
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const item =
+    'flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm font-medium transition';
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 py-1 pl-1 pr-1.5 transition sm:gap-2 sm:py-1.5 sm:pl-1.5 sm:pr-2.5 hover:border-slate-600 hover:bg-slate-800"
+      >
+        <span className="grid h-7 w-7 place-items-center rounded-md bg-indigo-600 text-xs font-bold text-white">
+          {roleLabel.slice(0, 1).toUpperCase()}
+        </span>
+        <span className="hidden text-xs font-semibold capitalize text-slate-300 sm:block">
+          {roleLabel}
+        </span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 z-50 mt-2 w-48 rounded-lg border border-slate-700 bg-slate-900 p-1 shadow-xl"
+        >
+          {showSettings && (
+            <Link
+              href="/settings"
+              role="menuitem"
+              onClick={() => setOpen(false)}
+              className={`${item} text-slate-300 hover:bg-slate-800 hover:text-white`}
+            >
+              <Settings className="h-4 w-4" /> Settings
+            </Link>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onLogout();
+            }}
+            className={`${item} text-rose-400 hover:bg-rose-500/10`}
+          >
+            <LogOut className="h-4 w-4" /> Sign out
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// The signed-in account's access profile, kept across the remount every
+// navigation causes. Without it each page change re-requested
+// /access/me and, until the answer came back, showed a restricted operator
+// every sidebar item. Keyed by token, so another sign-in never sees it. It
+// only shapes the sidebar: the API enforces every permission on its own.
+const ACCESS_FRESH_MS = 30_000;
+let accessCache = null; // { token, value, at }
+
+function cachedAccess(token) {
+  return token && accessCache?.token === token ? accessCache : null;
+}
+
+export function AdminShell({ children, title, subtitle, actions }) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const [ready, setReady] = useState(false);
+  const [role, setRole] = useState('');
+  const [access, setAccess] = useState(() =>
+    typeof window === 'undefined' ? null : cachedAccess(getAdminToken())?.value ?? null,
+  );
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(readNavCollapsed);
+
+  const toggleCollapsed = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      window.localStorage.setItem(NAV_COLLAPSED_KEY, next ? '1' : '0');
+    } catch {
+      // Storage disabled — the toggle still works until the next page load.
+    }
+  };
+
+  useEffect(() => {
+    const token = getAdminToken();
+    if (!token) {
       router.replace('/login');
-      return;
+      return undefined;
     }
     setRole(getAdminRole() || 'admin');
     setReady(true);
-  }, [router]);
+    const cached = cachedAccess(token);
+    if (cached) {
+      setAccess(cached.value);
+      if (Date.now() - cached.at < ACCESS_FRESH_MS) return undefined;
+    }
+    let cancelled = false;
+    adminApi('/api/v1/admin/access/me')
+      .then((res) => {
+        accessCache = { token, value: res, at: Date.now() };
+        if (!cancelled) setAccess(res);
+      })
+      .catch(() => {
+        // A missing profile must not hide the console. Full access until it
+        // loads, unless an earlier answer is already on screen.
+        if (!cancelled && !cached) setAccess({ unrestricted: true, permissions: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router, pathname]);
 
   const logout = async () => {
     const ok = await confirmDialog({
@@ -324,9 +695,17 @@ export function AdminShell({ children, title, subtitle, actions }) {
       confirmText: 'Sign out',
     });
     if (!ok) return;
+    stopAdminNotifications();
     clearAdminToken();
     router.push('/login');
   };
+
+  // Notifications are for roles that can open at least one of their pages.
+  // Until the role loads (access is null) that is everyone.
+  const notify = canView(access, NOTIFICATION_MODULES);
+  useEffect(() => {
+    if (!notify) stopAdminNotifications();
+  }, [notify]);
 
   if (!ready) {
     return (
@@ -336,13 +715,19 @@ export function AdminShell({ children, title, subtitle, actions }) {
     );
   }
 
-  const roleLabel = role.replace(/_/g, ' ');
+  const roleLabel = (access?.role || role || 'admin').replace(/_/g, ' ');
+  const pageItem = navItemForPath(pathname);
+  const pageBlocked = pageItem ? !canView(access, pageItem.module) : false;
+  const demo = isDemoPath(pathname);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-200">
       {/* Desktop sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-60 flex-col border-r border-slate-800 bg-slate-900 lg:flex">
-        <SidebarContent />
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 hidden flex-col overflow-hidden border-r border-slate-800 bg-slate-900 transition-[width] duration-200 lg:flex ${collapsed ? 'w-16' : 'w-60'
+          }`}
+      >
+        <SidebarContent access={access} collapsed={collapsed} />
       </aside>
 
       {/* Mobile drawer */}
@@ -352,61 +737,80 @@ export function AdminShell({ children, title, subtitle, actions }) {
             className="absolute inset-0 bg-black/70"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="absolute inset-y-0 left-0 flex w-60 flex-col border-r border-slate-800 bg-slate-900">
+          <aside className="absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col border-r border-slate-800 bg-slate-900 shadow-2xl shadow-black/60">
             <button
               onClick={() => setMobileOpen(false)}
-              className="absolute right-3 top-4 grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+              aria-label="Close menu"
+              className="absolute right-3 top-4 z-10 grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
-            <SidebarContent onNavigate={() => setMobileOpen(false)} />
+            <SidebarContent access={access} onNavigate={() => setMobileOpen(false)} />
           </aside>
         </div>
       )}
 
-      <div className="lg:pl-60">
+      <div className={`transition-[padding] duration-200 ${collapsed ? 'lg:pl-16' : 'lg:pl-60'}`}>
         {/* Top bar */}
-        <header className="sticky top-0 z-30 flex h-16 items-center gap-3 border-b border-slate-800 bg-slate-950/95 px-4 backdrop-blur sm:px-6">
+        <header className="sticky top-0 z-30 flex min-h-[3.5rem] flex-wrap items-center gap-x-2 gap-y-2 border-b border-slate-800 bg-slate-950/95 px-3 py-2 backdrop-blur sm:min-h-[4rem] sm:gap-x-3 sm:px-6">
           <button
             onClick={() => setMobileOpen(true)}
-            className="grid h-9 w-9 place-items-center rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 lg:hidden"
+            aria-label="Open menu"
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 lg:hidden"
           >
             <Menu className="h-4 w-4" />
           </button>
-          <div className="min-w-0">
-            <h1 className="truncate font-display text-lg font-bold text-white sm:text-xl">
+          <button
+            onClick={toggleCollapsed}
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+            className="hidden h-9 w-9 shrink-0 place-items-center rounded-lg border border-slate-700 text-slate-300 transition hover:bg-slate-800 hover:text-white lg:grid"
+          >
+            {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </button>
+          <div className="min-w-[4.5rem] flex-1">
+            <h1 className="truncate font-display text-base font-bold text-white sm:text-xl">
               {title}
             </h1>
-            {subtitle && <p className="truncate text-xs text-slate-500">{subtitle}</p>}
+            {subtitle && <p className="hidden truncate text-xs text-slate-500 sm:block">{subtitle}</p>}
           </div>
-          <div className="ml-auto flex items-center gap-2.5">
-            {actions}
-            <Link
-              href={WEB_URL}
-              target="_blank"
-              className="hidden items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white sm:flex"
-            >
-              <ExternalLink className="h-3.5 w-3.5" /> View site
-            </Link>
-            <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 py-1.5 pl-1.5 pr-3">
-              <span className="grid h-7 w-7 place-items-center rounded-md bg-indigo-600 text-xs font-bold text-white">
-                {roleLabel.slice(0, 1).toUpperCase()}
-              </span>
-              <span className="hidden text-xs font-semibold capitalize text-slate-300 sm:block">
-                {roleLabel}
-              </span>
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+            {/* Page actions sit beside the bell on every screen size. Buttons are
+                tighter on phones; if a page has more than fit, they scroll in
+                place instead of pushing the bell and account menu off screen. */}
+            {actions && (
+              <div className="scrollbar-hide flex min-w-0 items-center gap-1.5 empty:hidden max-sm:overflow-x-auto sm:gap-2 max-sm:[&_button]:shrink-0 max-sm:[&_button]:whitespace-nowrap max-sm:[&_button]:px-2.5 max-sm:[&_button]:py-1.5 max-sm:[&_button]:text-xs">
+                {actions}
+              </div>
+            )}
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+              {canView(access, 'demo') && <EnvironmentSwitch demo={demo} />}
+              {notify && <NotificationBell />}
+              <AccountMenu
+                roleLabel={roleLabel}
+                showSettings={!demo && canView(access, ['access', 'demo'])}
+                onLogout={logout}
+              />
             </div>
-            <button
-              onClick={logout}
-              title="Sign out"
-              className="grid h-9 w-9 place-items-center rounded-lg border border-slate-700 text-slate-400 transition hover:border-rose-500/50 hover:bg-rose-500/10 hover:text-rose-400"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
           </div>
         </header>
+        {demo && <DemoBanner />}
 
-        <main className="mx-auto max-w-[1600px] animate-fade-up p-4 sm:p-6">{children}</main>
+        {/* Collapsing the rail is a request for room, so the content cap lifts too. */}
+        <main
+          className="w-full min-w-0 max-w-none animate-fade-up p-3 sm:p-5 lg:p-6"
+        >
+          {pageBlocked ? (
+            <EmptyState
+              icon={ShieldCheck}
+              title="This page isn't in your role"
+              hint="Ask someone with Users & Roles to add it, or switch to a role that includes it."
+            />
+          ) : (
+            children
+          )}
+        </main>
       </div>
     </div>
   );
@@ -431,31 +835,31 @@ const ACCENTS = {
   amber: 'bg-amber-500/10 text-amber-400 ring-amber-500/20',
 };
 
-export function StatCard({ label, value, icon: Icon, accent = 'brand', hint, trend }) {
+export function StatCard({ label, value, icon: Icon, accent = 'brand', hint, trend, className = '' }) {
   const a = ACCENTS[accent] ?? ACCENTS.brand;
   return (
-    <div className="group rounded-xl border border-slate-800 bg-slate-900 p-5 transition hover:border-slate-700">
-      <div className="flex items-start justify-between gap-3">
+    <div className={`group min-w-0 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2.5 transition hover:border-slate-700 sm:px-3.5 sm:py-3 ${className}`}>
+      <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
             {label}
           </p>
-          <p className="mt-2 font-display text-2xl font-bold tracking-tight text-white">
+          <p className="mt-1 font-display text-lg font-bold leading-tight tracking-tight text-white">
             {value}
           </p>
-          {hint && <p className="mt-1 text-xs text-slate-500">{hint}</p>}
+          {hint && <p className="mt-0.5 text-[11px] text-slate-500">{hint}</p>}
         </div>
         {Icon && (
           <span
-            className={`grid h-10 w-10 shrink-0 place-items-center rounded-lg ring-1 ring-inset ${a}`}
+            className={`grid h-7 w-7 shrink-0 place-items-center rounded-md ring-1 ring-inset ${a}`}
           >
-            <Icon className="h-5 w-5" />
+            <Icon className="h-3.5 w-3.5" />
           </span>
         )}
       </div>
       {trend != null && (
         <p
-          className={`mt-3 inline-flex items-center gap-1 text-xs font-semibold ${trend >= 0 ? 'text-emerald-400' : 'text-rose-400'
+          className={`mt-2 inline-flex items-center gap-1 text-xs font-semibold ${trend >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
         >
           {trend >= 0 ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -532,12 +936,13 @@ export function ErrorState({ message, onRetry, className = '' }) {
   );
 }
 
-export function Field({ label, children, hint, className = '' }) {
+export function Field({ label, children, hint, className = '', required = false }) {
   return (
     <label className={`block ${className}`}>
       {label && (
         <span className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-500">
           {label}
+          {required && <span className="text-rose-400"> *</span>}
         </span>
       )}
       {children}
@@ -547,7 +952,7 @@ export function Field({ label, children, hint, className = '' }) {
 }
 
 const INPUT_CLS =
-  'w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20';
+  'w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-base text-white sm:px-3.5 sm:text-sm placeholder-slate-500 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20';
 
 export function Input({ className = '', ...props }) {
   return <input className={`${INPUT_CLS} ${className}`} {...props} />;
@@ -562,6 +967,81 @@ export function Select({ children, className = '', ...props }) {
     <select className={`${INPUT_CLS} ${className}`} {...props}>
       {children}
     </select>
+  );
+}
+
+/**
+ * One bordered control holding a From → To date pair, sized to match Input and
+ * Select so it lines up in filter bars. Grows to full width on phones.
+ */
+export function DateRangeInput({
+  label,
+  from,
+  to,
+  onFromChange,
+  onToChange,
+  min,
+  max,
+  // Optional per-end limits (e.g. From may not pass To).
+  fromMax,
+  toMin,
+  className = '',
+}) {
+  // Clicking anywhere on a date opens the browser's calendar, not only its
+  // small icon. showPicker is missing in older browsers and throws when the
+  // page is not focused, so it is optional.
+  const openPicker = (e) => {
+    try {
+      e.currentTarget.showPicker?.();
+    } catch {
+      /* fall back to the native icon */
+    }
+  };
+  const dateCls =
+    'min-w-0 flex-1 cursor-pointer bg-transparent p-0 text-base font-medium leading-5 text-white outline-none [color-scheme:dark] sm:text-sm';
+  const half =
+    'flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 py-2.5 transition hover:bg-slate-900/60 sm:min-w-[10.5rem]';
+  const tag = 'shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-500';
+  return (
+    <div
+      role="group"
+      aria-label={label || 'Date range'}
+      className={`flex min-w-0 items-stretch overflow-hidden rounded-lg border border-slate-700 bg-slate-950 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 ${className}`}
+    >
+      {label && (
+        <span className="hidden shrink-0 items-center gap-1.5 border-r border-slate-800 bg-slate-900/60 px-3 text-xs font-semibold text-slate-400 sm:flex">
+          <Calendar className="h-3.5 w-3.5 text-slate-500" />
+          {label}
+        </span>
+      )}
+      <label className={half}>
+        <span className={tag}>From</span>
+        <input
+          type="date"
+          aria-label={label ? `${label} from` : 'From date'}
+          value={from ?? ''}
+          min={min}
+          max={fromMax ?? max}
+          onChange={onFromChange}
+          onClick={openPicker}
+          className={dateCls}
+        />
+      </label>
+      <span aria-hidden className="w-px shrink-0 bg-slate-800" />
+      <label className={half}>
+        <span className={tag}>To</span>
+        <input
+          type="date"
+          aria-label={label ? `${label} to` : 'To date'}
+          value={to ?? ''}
+          min={toMin ?? min}
+          max={max}
+          onChange={onToChange}
+          onClick={openPicker}
+          className={dateCls}
+        />
+      </label>
+    </div>
   );
 }
 
@@ -668,7 +1148,20 @@ export function ImageUploadField({ id, label, value, onChange, placeholder = 'ht
   );
 }
 
-export function Modal({ open, onClose, title, children, footer, size = 'md' }) {
+export function Modal({
+  open,
+  onClose,
+  title,
+  subtitle,
+  children,
+  footer,
+  size = 'lg',
+  leading,
+  kicker,
+  titleClassName,
+  panelClassName,
+  headerClassName,
+}) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
@@ -680,25 +1173,45 @@ export function Modal({ open, onClose, title, children, footer, size = 'md' }) {
   }, [open, onClose]);
 
   if (!open || !mounted) return null;
-  const widths = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-6xl' };
+  const widths = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-6xl', '2xl': 'max-w-[96vw]' };
+  const surface = panelClassName || 'border-slate-800 bg-slate-900 shadow-black/60';
   return createPortal(
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4">
       <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" onClick={onClose} />
       <div
-        className={`relative flex max-h-[90vh] w-full flex-col ${widths[size]} animate-fade-up rounded-xl border border-slate-800 bg-slate-900 shadow-2xl shadow-black/60`}
+        className={`relative flex max-h-[92dvh] w-full flex-col sm:max-h-[90vh] ${widths[size]} animate-fade-up rounded-t-2xl border border-b-0 shadow-2xl sm:rounded-xl sm:border-b ${surface}`}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-5 py-4">
-          <h3 className="font-display text-base font-bold text-white">{title}</h3>
+        <div
+          className={`relative flex shrink-0 items-center gap-3 border-b px-4 py-3.5 sm:px-5 sm:py-4 ${headerClassName || 'border-slate-800'
+            }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            {leading}
+            <div className="min-w-0">
+              <h3 className={titleClassName || 'font-display text-base font-bold text-white'}>
+                {title}
+              </h3>
+              {subtitle && !kicker && (
+                <p className="mt-0.5 truncate text-xs font-normal text-slate-400">{subtitle}</p>
+              )}
+            </div>
+          </div>
+          {kicker && (
+            <p className="pointer-events-none absolute left-1/2 hidden -translate-x-1/2 text-[10px] font-semibold uppercase tracking-[0.22em] text-slate-500 md:block">
+              {kicker}
+            </p>
+          )}
           <button
             onClick={onClose}
-            className="grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+            aria-label="Close"
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">{children}</div>
         {footer && (
-          <div className="flex shrink-0 justify-end gap-2 border-t border-slate-800 px-5 py-4">
+          <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-slate-800 px-4 py-3 [padding-bottom:max(0.75rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-4">
             {footer}
           </div>
         )}
@@ -749,7 +1262,7 @@ export function FilterDrawer({ open, onClose, title = 'Filters', subtitle, onCle
         className={`absolute inset-y-0 right-0 flex w-full max-w-sm flex-col border-l border-slate-800 bg-slate-900 shadow-2xl shadow-black/60 transition-transform duration-300 ease-out ${visible ? 'translate-x-0' : 'translate-x-full'
           }`}
       >
-        <div className="flex shrink-0 items-start gap-3 border-b border-slate-800 px-5 py-4">
+        <div className="flex shrink-0 items-start gap-3 border-b border-slate-800 px-4 py-4 sm:px-5">
           <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-indigo-500/10 text-indigo-400 ring-1 ring-inset ring-indigo-500/20">
             <SlidersHorizontal className="h-5 w-5" />
           </span>
@@ -764,8 +1277,8 @@ export function FilterDrawer({ open, onClose, title = 'Filters', subtitle, onCle
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5">{children}</div>
-        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-800 px-5 py-4">
+        <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-5 sm:px-5">{children}</div>
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-800 px-4 py-4 [padding-bottom:max(1rem,env(safe-area-inset-bottom))] sm:px-5">
           <Button variant="secondary" onClick={onClear} disabled={!onClear}>
             Clear all
           </Button>
@@ -784,9 +1297,12 @@ export function FilterDrawer({ open, onClose, title = 'Filters', subtitle, onCle
   );
 }
 
-export function EmptyState({ icon: Icon = Inbox, title = 'Nothing here yet', hint }) {
+export function EmptyState({ icon: Icon = Inbox, title = 'Nothing here yet', hint, plain = false }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/50 py-16 text-center">
+    <div
+      className={`flex flex-col items-center justify-center px-4 py-10 text-center sm:py-14 ${plain ? '' : 'rounded-xl border border-dashed border-slate-800 bg-slate-900/50'
+        }`}
+    >
       <span className="grid h-14 w-14 place-items-center rounded-xl bg-slate-800 text-slate-500">
         <Icon className="h-7 w-7" />
       </span>
@@ -851,21 +1367,470 @@ export function StatusBadge({ status }) {
   );
 }
 
+/* ------------------------- Manual adjustment wallet ------------------------ */
+
+// The two wallets a manual add/deduct can move. Nothing is preselected: the
+// admin picks one every time (see api/core/wallet_adjustments.py).
+export const ADJUSTMENT_WALLETS = [
+  {
+    value: 'real_money',
+    label: 'Real Money',
+    balanceKey: 'main_balance',
+    hint: 'Main balance · withdrawable',
+  },
+  {
+    value: 'bonus_money',
+    label: 'Bonus Money',
+    balanceKey: 'bonus_balance',
+    hint: 'Bonus balance · not withdrawable',
+  },
+];
+
+const ADJUSTMENT_WALLET_TONES = {
+  real_money: 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30',
+  bonus_money: 'bg-violet-500/10 text-violet-300 ring-violet-500/30',
+};
+
+/** "Manual · Real Money" or "Manual · Bonus Money" for a manual adjustment row. */
+export function AdjustmentWalletBadge({ row }) {
+  const category = row?.adjustment_category;
+  if (!category) return null;
+  const label =
+    row.adjustment_category_label ??
+    ADJUSTMENT_WALLETS.find((w) => w.value === category)?.label ??
+    category;
+  return (
+    <span
+      className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
+        ADJUSTMENT_WALLET_TONES[category] ?? 'bg-slate-500/15 text-slate-300 ring-slate-500/30'
+      }`}
+    >
+      Manual · {label}
+    </span>
+  );
+}
+
+/** A ledger Type cell: a manual adjustment shows which wallet it moved, and who. */
+export function LedgerTypeCell({ row }) {
+  if (row?.adjustment_category) {
+    return (
+      <div className="flex flex-col items-start gap-1">
+        <span className="whitespace-nowrap text-slate-300">Manual adjustment</span>
+        <AdjustmentWalletBadge row={row} />
+        {row.adjusted_by && (
+          <span className="whitespace-nowrap text-[11px] text-slate-500">
+            by {row.adjusted_by}
+          </span>
+        )}
+      </div>
+    );
+  }
+  return (
+    <span className="capitalize text-slate-300">
+      {String(row?.type || '—').replace(/_/g, ' ')}
+    </span>
+  );
+}
+
+// The Deposits page and report tell these five kinds of row apart (see
+// api/core/wallet_adjustments.py KIND_LABELS). Only a regular deposit came in
+// through a payment method; the manual kinds are never counted as deposits.
+export const MANUAL_ADJUSTMENT_KINDS = [
+  { value: 'real_money_addition', label: 'Manual Real Money addition', short: 'Real Money added' },
+  { value: 'real_money_deduction', label: 'Manual Real Money deduction', short: 'Real Money deducted' },
+  { value: 'bonus_money_addition', label: 'Manual Bonus addition', short: 'Bonus added' },
+  { value: 'bonus_money_deduction', label: 'Manual Bonus deduction', short: 'Bonus deducted' },
+];
+
+// The Deposits page's Category filter ('' is every row).
+export const CASHIER_CATEGORY_OPTIONS = [
+  { value: '', label: 'All' },
+  { value: 'deposit', label: 'Regular deposits' },
+  { value: 'manual', label: 'All manual adjustments' },
+  ...MANUAL_ADJUSTMENT_KINDS.map(({ value, label }) => ({ value, label: `${label}s` })),
+];
+
+const CASHIER_CATEGORY_TONES = {
+  deposit: 'bg-sky-500/10 text-sky-300 ring-sky-500/30',
+  real_money_addition: 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30',
+  real_money_deduction: 'bg-rose-500/10 text-rose-300 ring-rose-500/30',
+  bonus_money_addition: 'bg-violet-500/10 text-violet-300 ring-violet-500/30',
+  bonus_money_deduction: 'bg-amber-500/10 text-amber-300 ring-amber-500/30',
+};
+
+/** Regular deposit, or which manual adjustment a cashier row is. */
+export function CashierCategoryBadge({ row }) {
+  const kind = row?.cashier_category;
+  if (!kind) return <span className="text-slate-600">—</span>;
+  return (
+    <span
+      className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
+        CASHIER_CATEGORY_TONES[kind] ?? 'bg-slate-500/15 text-slate-300 ring-slate-500/30'
+      }`}
+    >
+      {row.cashier_category_label ?? kind}
+    </span>
+  );
+}
+
+/** A cashier amount: a manual deduction reads as one (−₹500, in red). */
+export function CashierAmount({ row, className = '' }) {
+  const signed = Number(row?.signed_amount ?? row?.amount ?? 0);
+  const deduction = !!row?.adjustment_category && signed < 0;
+  return (
+    <span
+      className={`font-semibold tabular-nums ${
+        deduction ? 'text-rose-400' : 'text-emerald-400'
+      } ${className}`}
+    >
+      {deduction ? '−' : ''}
+      {inr(Math.abs(signed))}
+    </span>
+  );
+}
+
 /* ----------------------------- Transaction ref ----------------------------- */
 
-function TxDetailRow({ label, children }) {
+// Same row rhythm as the round settlement report: icon, small uppercase
+// label, value pinned to the right.
+function TxReportRow({ icon: Icon, label, children, iconClass = 'text-slate-500', valueClass = 'text-slate-200' }) {
   return (
-    <div className="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
-      <dt className="shrink-0 text-slate-500">{label}</dt>
-      <dd className="text-right font-medium text-slate-200">{children}</dd>
+    <div className="flex items-start gap-2.5 py-[7px]">
+      <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${iconClass}`} />
+      <span className="shrink-0 pt-px text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+        {label}
+      </span>
+      <span className={`ml-auto min-w-0 max-w-[62%] text-right text-xs font-medium leading-snug ${valueClass}`}>
+        {children ?? '—'}
+      </span>
+    </div>
+  );
+}
+
+function TxReportSection({ title, icon: Icon, boxed, children, footer }) {
+  return (
+    <section
+      className={`flex h-full flex-col ${boxed ? 'rounded-xl border border-slate-800 bg-slate-950/60 p-4' : 'px-1 py-4 lg:px-2'
+        }`}
+    >
+      <h4 className="mb-2 flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.16em] text-slate-100">
+        <span className="grid h-5 w-5 place-items-center rounded-full bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30">
+          <Icon className="h-3 w-3" />
+        </span>
+        {title}
+      </h4>
+      <div className="divide-y divide-slate-800">{children}</div>
+      {footer && <div className="mt-auto pt-5">{footer}</div>}
+    </section>
+  );
+}
+
+function TxResultPill({ tone, children }) {
+  const tones = {
+    loss: 'bg-rose-500/15 text-rose-400 ring-rose-500/30',
+    profit: 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30',
+    pending: 'bg-amber-500/15 text-amber-400 ring-amber-500/30',
+    flat: 'bg-slate-800 text-slate-300 ring-slate-700',
+  };
+  return (
+    <div className={`rounded-lg px-4 py-3 text-center text-sm font-bold tracking-wide ring-1 ${tones[tone] || tones.flat}`}>
+      {children}
+    </div>
+  );
+}
+
+const txDash = (v) => (v === null || v === undefined || v === '' ? '—' : v);
+
+const txLabel = (v) =>
+  String(v || '')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
+function txStatusClass(status) {
+  const s = String(status || '').toLowerCase();
+  if (['completed', 'won', 'paid', 'approved'].includes(s)) {
+    return 'font-bold tracking-wide text-emerald-400';
+  }
+  if (['pending', 'processing', 'requested'].includes(s)) {
+    return 'font-bold tracking-wide text-amber-400';
+  }
+  if (['rejected', 'failed', 'lost', 'cancelled'].includes(s)) {
+    return 'font-bold tracking-wide text-rose-500';
+  }
+  return 'font-bold tracking-wide text-slate-300';
+}
+
+// Withdrawal payout details are stored as "Network: TRC20 | Wallet: T...".
+// Split that back into rows when every segment is "Label: value".
+function parseDestination(ref) {
+  if (!ref || !String(ref).includes(': ')) return null;
+  const parts = String(ref).split(' | ');
+  const rows = [];
+  for (const part of parts) {
+    const idx = part.indexOf(': ');
+    if (idx <= 0) return null;
+    const label = part.slice(0, idx).trim();
+    const value = part.slice(idx + 2).trim();
+    if (!label || !value) return null;
+    rows.push({ label, value });
+  }
+  return rows.length ? rows : null;
+}
+
+function destinationIcon(label) {
+  const key = label.toLowerCase();
+  if (key.includes('network')) return Network;
+  if (key.includes('wallet') || key.includes('upi') || key.includes('a/c')) return Wallet;
+  if (key.includes('bank')) return Building2;
+  return Hash;
+}
+
+const MONO = 'break-all font-mono text-[11px] text-slate-300';
+
+function TxSettlementReport({ tx }) {
+  const isBet = tx.type === 'bet_settlement';
+  const destination = isBet ? null : parseDestination(tx.reference_number);
+  const status = String(tx.status || '').toLowerCase();
+  const terminal = ['completed', 'rejected', 'failed', 'cancelled'].includes(status);
+  const betSettled =
+    tx.result === 'won' ||
+    tx.result === 'lost' ||
+    tx.notes === 'Win' ||
+    tx.notes === 'Loss' ||
+    (isBet && terminal);
+  const betPending = isBet && !betSettled;
+  const profit = tx.profit_loss == null ? null : Number(tx.profit_loss);
+  const stake = tx.bet_amount == null ? null : Number(tx.bet_amount);
+  const payout = betPending || tx.win_amount == null ? null : Number(tx.win_amount);
+  const amountLost = stake == null || payout == null ? null : Math.max(0, stake - payout);
+  // A manual adjustment (either wallet) is stored signed: negative is a deduction.
+  const manual = !!tx.adjustment_category;
+  const outgoing =
+    tx.type === 'withdrawal' ||
+    (manual && Number(tx.amount) < 0) ||
+    (isBet && (tx.result === 'lost' || (profit != null && profit < 0) || tx.notes === 'Loss'));
+  const incoming =
+    (manual && Number(tx.amount) >= 0) ||
+    (!manual && ['deposit', 'bonus_credit', 'refund'].includes(tx.type)) ||
+    (isBet && !betPending && !outgoing);
+  const note =
+    tx.notes && !(isBet && (tx.notes === 'Win' || tx.notes === 'Loss')) ? tx.notes : null;
+  const user = tx.full_name ? `${tx.full_name} (${tx.username})` : tx.username;
+
+  let pillTone = 'flat';
+  let pillText = txLabel(status || 'recorded');
+  if (betPending || status === 'pending' || status === 'processing') {
+    pillTone = 'pending';
+    pillText = txLabel(betPending ? tx.result || 'pending' : status);
+  } else if (isBet && profit != null) {
+    if (profit < 0) {
+      pillTone = 'loss';
+      pillText = `Net loss: −${inr(Math.abs(profit))}`;
+    } else if (profit > 0) {
+      pillTone = 'profit';
+      pillText = `Net profit: +${inr(profit)}`;
+    } else {
+      pillText = `Net: ${inr(0)}`;
+    }
+  } else if (status === 'rejected' || status === 'failed' || status === 'cancelled') {
+    pillTone = 'loss';
+    pillText = txLabel(status);
+  } else if (terminal && outgoing) {
+    pillTone = 'loss';
+    pillText = `Net out: −${inr(Math.abs(Number(tx.amount)))}`;
+  } else if (terminal && incoming) {
+    pillTone = 'profit';
+    pillText = `Net in: +${inr(tx.amount)}`;
+  } else if (terminal) {
+    pillText = `${txLabel(tx.type)}: ${inr(tx.amount)}`;
+  }
+
+  const resultLabel = isBet
+    ? tx.result === 'won'
+      ? 'Win'
+      : tx.result === 'lost'
+        ? 'Loss'
+        : tx.result === 'pending'
+          ? 'Pending'
+          : txLabel(status)
+    : txLabel(status);
+
+  return (
+    <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
+      <TxReportSection title="Transaction" icon={Info} boxed>
+        <TxReportRow icon={Users} label="User">
+          {txDash(user)}
+        </TxReportRow>
+        <TxReportRow icon={List} label="Type">
+          {manual ? 'Manual adjustment' : txLabel(tx.type)}
+        </TxReportRow>
+        {manual ? (
+          <TxReportRow icon={Wallet} label="Wallet">
+            <AdjustmentWalletBadge row={tx} />
+          </TxReportRow>
+        ) : (
+          <TxReportRow icon={CreditCard} label="Method">
+            {txDash(tx.payment_method ? txLabel(tx.payment_method) : null)}
+          </TxReportRow>
+        )}
+        {isBet && (
+          <TxReportRow icon={Gamepad2} label="Game" valueClass="text-indigo-300">
+            {txDash(tx.game_name)}
+          </TxReportRow>
+        )}
+        {isBet && (
+          <TxReportRow icon={Building2} label="Provider">
+            {txDash(tx.game_provider)}
+          </TxReportRow>
+        )}
+        {isBet && tx.game_category && (
+          <TxReportRow icon={Shapes} label="Category">
+            {txLabel(tx.game_category)}
+          </TxReportRow>
+        )}
+        <TxReportRow icon={Circle} label="Status" valueClass={txStatusClass(isBet && tx.result ? tx.result : status)}>
+          {resultLabel.toUpperCase()}
+        </TxReportRow>
+        {isBet ? (
+          <TxReportRow icon={Hash} label="Round ID" valueClass={MONO}>
+            {txDash(tx.game_round || tx.reference_number)}
+          </TxReportRow>
+        ) : (
+          !destination && (
+            <TxReportRow icon={Hash} label="Reference" valueClass={MONO}>
+              {txDash(tx.reference_number)}
+            </TxReportRow>
+          )
+        )}
+        <TxReportRow icon={Hash} label="Transaction ID" valueClass={MONO}>
+          {txDash(tx.id)}
+        </TxReportRow>
+        <TxReportRow icon={Calendar} label="Created">
+          {fmtDate(tx.created_at)}
+        </TxReportRow>
+        <TxReportRow icon={Calendar} label="Settled">
+          {terminal || (isBet && !betPending) ? fmtDate(tx.settled_at) : '—'}
+        </TxReportRow>
+      </TxReportSection>
+
+      <TxReportSection title={isBet ? 'Bet Details' : 'Payment'} icon={Info} boxed>
+        {isBet ? (
+          <>
+            {tx.bet_id && (
+              <TxReportRow icon={Hash} label="Bet ID" valueClass={MONO}>
+                {tx.bet_id}
+              </TxReportRow>
+            )}
+            <TxReportRow icon={CircleDollarSign} label="Stake">
+              {stake == null ? '—' : inr(stake)}
+            </TxReportRow>
+            <TxReportRow icon={Trophy} label="Payout">
+              {payout == null ? '—' : inr(payout)}
+            </TxReportRow>
+            <TxReportRow icon={Wallet} label="Balance Before">
+              {tx.balance_before == null ? '—' : inr(tx.balance_before)}
+            </TxReportRow>
+            <TxReportRow icon={Wallet} label="Balance After">
+              {tx.balance_after == null ? '—' : inr(tx.balance_after)}
+            </TxReportRow>
+          </>
+        ) : (
+          <>
+            <TxReportRow
+              icon={outgoing ? TrendingDown : incoming ? TrendingUp : CircleDollarSign}
+              label="Amount"
+              iconClass={outgoing ? 'text-rose-400' : incoming ? 'text-emerald-400' : 'text-slate-500'}
+            >
+              {inr(tx.amount)}
+            </TxReportRow>
+            <TxReportRow icon={CircleDollarSign} label="Currency">
+              {txDash(tx.currency)}
+            </TxReportRow>
+            {(destination || []).map((row) => (
+              <TxReportRow
+                key={row.label}
+                icon={destinationIcon(row.label)}
+                label={row.label}
+                valueClass={MONO}
+              >
+                {row.value}
+              </TxReportRow>
+            ))}
+          </>
+        )}
+        {note && (
+          <TxReportRow icon={FileText} label="Notes">
+            {note}
+          </TxReportRow>
+        )}
+        {tx.payment_proof_url && (
+          <TxReportRow icon={ImageIcon} label="Proof">
+            <a
+              href={tx.payment_proof_url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-indigo-300 hover:text-indigo-200 hover:underline"
+            >
+              View
+            </a>
+          </TxReportRow>
+        )}
+      </TxReportSection>
+
+      <TxReportSection
+        title="Results"
+        icon={Trophy}
+        boxed
+        footer={<TxResultPill tone={pillTone}>{pillText.toUpperCase()}</TxResultPill>}
+      >
+        <TxReportRow
+          icon={Circle}
+          label={isBet ? 'Result' : 'Status'}
+          valueClass={txStatusClass(isBet && tx.result ? tx.result : status)}
+        >
+          {resultLabel.toUpperCase()}
+        </TxReportRow>
+        {isBet ? (
+          <>
+            <TxReportRow icon={Hash} label="Total Wager" iconClass="text-indigo-400">
+              {stake == null ? '—' : inr(stake)}
+            </TxReportRow>
+            <TxReportRow icon={TrendingUp} label="Amount Received" iconClass="text-emerald-400">
+              {payout == null ? '—' : inr(payout)}
+            </TxReportRow>
+            <TxReportRow icon={TrendingDown} label="Amount Lost" iconClass="text-rose-400">
+              {amountLost == null ? '—' : inr(amountLost)}
+            </TxReportRow>
+          </>
+        ) : (
+          <>
+            <TxReportRow
+              icon={outgoing ? TrendingDown : incoming ? TrendingUp : CircleDollarSign}
+              label="Amount"
+              iconClass={outgoing ? 'text-rose-400' : incoming ? 'text-emerald-400' : 'text-slate-500'}
+            >
+              {inr(manual ? Math.abs(Number(tx.amount)) : tx.amount)}
+            </TxReportRow>
+            <TxReportRow icon={CreditCard} label={manual ? 'Wallet' : 'Method'}>
+              {manual ? (
+                <AdjustmentWalletBadge row={tx} />
+              ) : (
+                txDash(tx.payment_method ? txLabel(tx.payment_method) : null)
+              )}
+            </TxReportRow>
+          </>
+        )}
+      </TxReportSection>
     </div>
   );
 }
 
 // A clickable reference id that opens the settlement transaction behind a
-// bet/round. Fetches on first open and caches the result.
-export function TxReference({ reference, transaction }) {
-  const label = reference ?? transaction?.reference_number;
+// bet/round. Fetches on first open and caches the result. Reads as the
+// sportsbook's bet id when the bet has one; the lookup still goes by reference.
+export function TxReference({ reference, transaction, betId }) {
+  const ref = reference ?? transaction?.reference_number;
+  const label = betId || transaction?.bet_id || ref;
   const [open, setOpen] = useState(false);
   // When the full transaction is handed in (e.g. the Transactions list already
   // has it), show it directly and skip the lookup.
@@ -873,7 +1838,7 @@ export function TxReference({ reference, transaction }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  if (!label) return <span className="text-slate-600">—</span>;
+  if (!ref) return <span className="text-slate-600">—</span>;
 
   const openTx = async () => {
     setOpen(true);
@@ -882,7 +1847,7 @@ export function TxReference({ reference, transaction }) {
     setError(null);
     try {
       const res = await adminApi(
-        `/api/v1/admin/transactions/by-reference/${encodeURIComponent(label)}`,
+        `/api/v1/admin/transactions/by-reference/${encodeURIComponent(ref)}`,
       );
       setTx(res);
     } catch (e) {
@@ -903,7 +1868,26 @@ export function TxReference({ reference, transaction }) {
         <Receipt className="h-3 w-3 shrink-0" />
         <span className="truncate">{label}</span>
       </button>
-      <Modal open={open} onClose={() => setOpen(false)} title="Transaction" size="md">
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        size="xl"
+        title={
+          tx
+            ? `Transaction (${tx.type === 'bet_settlement' && tx.game_name
+              ? tx.game_name
+              : txLabel(tx.type)
+            })`
+            : 'Transaction'
+        }
+        titleClassName="max-w-[15rem] truncate font-display text-sm font-bold uppercase tracking-wide text-white sm:max-w-xs"
+        kicker="Transaction & Settlement Report"
+        leading={
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-indigo-500/10 text-indigo-400 ring-1 ring-inset ring-indigo-500/20">
+            <Wallet className="h-4 w-4" />
+          </span>
+        }
+      >
         {loading ? (
           <p className="flex items-center gap-2 py-6 text-sm text-slate-400">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading transaction…
@@ -911,67 +1895,7 @@ export function TxReference({ reference, transaction }) {
         ) : error ? (
           <p className="py-6 text-sm text-rose-400">{error}</p>
         ) : tx ? (
-          <div className="space-y-3">
-            <dl className="divide-y divide-slate-800 rounded-lg border border-slate-800">
-              <TxDetailRow label="Reference">
-                <span className="font-mono text-xs">{tx.reference_number || '—'}</span>
-              </TxDetailRow>
-              <TxDetailRow label="User">
-                {tx.full_name ? `${tx.full_name} (${tx.username})` : tx.username}
-              </TxDetailRow>
-              <TxDetailRow label="Type">
-                <span className="capitalize">{String(tx.type).replace(/_/g, ' ')}</span>
-              </TxDetailRow>
-              {tx.type === 'bet_settlement' && (
-                <>
-                  <TxDetailRow label="Game">{tx.game_name || '—'}</TxDetailRow>
-                  <TxDetailRow label="Provider">{tx.game_provider || '—'}</TxDetailRow>
-                </>
-              )}
-              {tx.type === 'bet_settlement' && tx.bet_amount != null ? (
-                <>
-                  <TxDetailRow label="Balance before bet">
-                    {tx.balance_before == null ? '—' : money(tx.balance_before)}
-                  </TxDetailRow>
-                  <TxDetailRow label="Bet amount">{money(tx.bet_amount)}</TxDetailRow>
-                  <TxDetailRow label="Balance after bet">
-                    {tx.balance_after == null ? '—' : money(tx.balance_after)}
-                  </TxDetailRow>
-                  <TxDetailRow label="Result">
-                    {tx.result === 'pending' ? (
-                      <span className="text-amber-400">Pending</span>
-                    ) : (
-                      <span
-                        className={
-                          (tx.profit_loss ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }
-                      >
-                        {(tx.profit_loss ?? 0) >= 0 ? 'Win' : 'Loss'}{' '}
-                        {(tx.profit_loss ?? 0) >= 0 ? '+' : '−'}
-                        {money(Math.abs(tx.profit_loss ?? 0))}
-                      </span>
-                    )}
-                  </TxDetailRow>
-                </>
-              ) : (
-                <TxDetailRow label="Amount">{money(tx.amount)}</TxDetailRow>
-              )}
-              <TxDetailRow label="Status">
-                <StatusBadge status={tx.status} />
-              </TxDetailRow>
-              <TxDetailRow label="Method">{tx.payment_method || '—'}</TxDetailRow>
-              <TxDetailRow label="Date">{fmtDate(tx.created_at)}</TxDetailRow>
-            </dl>
-            {tx.notes &&
-              !(
-                tx.type === 'bet_settlement' &&
-                (tx.notes === 'Win' || tx.notes === 'Loss')
-              ) && (
-              <div className="rounded-lg border border-slate-800 bg-slate-950/40 px-4 py-3 text-sm text-slate-400">
-                {tx.notes}
-              </div>
-            )}
-          </div>
+          <TxSettlementReport tx={tx} />
         ) : null}
       </Modal>
     </>
@@ -980,9 +1904,9 @@ export function TxReference({ reference, transaction }) {
 
 /* -------------------------------- DataTable -------------------------------- */
 
-function TableSkeleton({ cols }) {
+function TableSkeleton({ cols, plain = false }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+    <div className={`overflow-hidden bg-slate-900 ${plain ? '' : 'rounded-xl border border-slate-800'}`}>
       <div className="divide-y divide-slate-800">
         {Array.from({ length: 6 }).map((_, r) => (
           <div key={r} className="flex gap-4 px-4 py-3.5">
@@ -1058,9 +1982,9 @@ export function Pagination({
     'grid h-8 w-8 place-items-center rounded-lg border border-slate-700 text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-700 disabled:hover:bg-transparent';
 
   return (
-    <div className="flex flex-col gap-3 px-1 pt-1 text-sm text-slate-400 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-2 px-1 pt-1 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:text-sm">
       <span>{label}</span>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
         <button
           type="button"
           className={arrowCls}
@@ -1081,8 +2005,8 @@ export function Pagination({
               type="button"
               onClick={() => onPage(p)}
               className={`grid h-8 min-w-[2rem] place-items-center rounded-lg border px-2 text-sm font-semibold transition ${p === page
-                  ? 'border-indigo-500 bg-indigo-600 text-white'
-                  : 'border-slate-700 text-slate-300 hover:border-slate-600 hover:bg-slate-800'
+                ? 'border-indigo-500 bg-indigo-600 text-white'
+                : 'border-slate-700 text-slate-300 hover:border-slate-600 hover:bg-slate-800'
                 }`}
             >
               {p + 1}
@@ -1102,7 +2026,7 @@ export function Pagination({
           <select
             value={perPage}
             onChange={(e) => onPerPage(Number(e.target.value))}
-            className="ml-1 rounded-lg border border-slate-700 bg-slate-900 py-1.5 pl-3 pr-7 text-sm font-medium text-slate-200 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+            className="ml-auto rounded-lg border border-slate-700 bg-slate-900 py-1.5 pl-3 pr-7 text-sm font-medium sm:ml-1 text-slate-200 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
           >
             {[...new Set([perPage, ...perPageOptions])]
               .sort((a, b) => a - b)
@@ -1115,6 +2039,91 @@ export function Pagination({
         )}
       </div>
     </div>
+  );
+}
+
+/* ---- Phone list-card pieces, shared so every list's cards look the same ---- */
+
+/** Label-left / value-right rows in a bordered box. `items`: [label, value][];
+ *  rows whose value is null/undefined are skipped. */
+export function CardDetails({ items }) {
+  const rows = items.filter(([, v]) => v !== null && v !== undefined);
+  if (!rows.length) return null;
+  return (
+    <dl className="mt-2.5 divide-y divide-slate-800/80 rounded-lg border border-slate-800 bg-slate-950/50 px-3 text-xs">
+      {rows.map(([label, value]) => (
+        <div key={label} className="flex items-center justify-between gap-3 py-2">
+          <dt className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-slate-500">{label}</dt>
+          <dd className="min-w-0 truncate text-right text-slate-200 [&>div]:justify-end">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+const CARD_ACTION_TONES = {
+  neutral: 'border-slate-700 text-slate-200 hover:border-slate-600 hover:bg-slate-800',
+  danger: 'border-rose-500/40 text-rose-300 hover:bg-rose-500/10',
+  success: 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10',
+};
+
+/** Bordered action button used along the bottom of a phone list card. */
+export function CardAction({ tone = 'neutral', icon: Icon, onClick, children, className = '' }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${CARD_ACTION_TONES[tone]} ${className}`}
+    >
+      {Icon && <Icon className="h-3.5 w-3.5 shrink-0" />}
+      <span className="truncate">{children}</span>
+    </button>
+  );
+}
+
+/**
+ * Phone card built from a table's own columns, for `mobileCard="auto"`.
+ * The first column is the heading and a `status` column sits beside it; every
+ * other labelled column becomes a label/value row (skipped when the row holds
+ * no value for it); an `actions` column goes full width at the bottom.
+ */
+function autoMobileCard(columns) {
+  const head = columns.find((c) => c.key !== 'actions' && c.key !== 'status' && c.label);
+  const status = columns.find((c) => c.key === 'status');
+  const actions = columns.find((c) => c.key === 'actions');
+  const rest = columns.filter((c) => c !== head && c !== status && c !== actions && c.label);
+  const show = (c, row, i) => (c.render ? c.render(row, i) : row[c.key] ?? '—');
+  const hasValue = (c, row) => {
+    if (c.render && !(c.key in row)) return true; // computed cell: always show
+    const v = row[c.key];
+    return v !== null && v !== undefined && String(v).trim() !== '';
+  };
+  return (row, i) => (
+    <>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 text-sm font-semibold text-white">{head ? show(head, row, i) : null}</div>
+        {status && <div className="shrink-0">{show(status, row, i)}</div>}
+      </div>
+      {rest.some((c) => hasValue(c, row)) && (
+        <dl className="mt-2.5 divide-y divide-slate-800/80 rounded-lg border border-slate-800 bg-slate-950/50 px-3">
+          {rest.filter((c) => hasValue(c, row)).map((c) => (
+            <div key={c.key} className="flex items-start justify-between gap-3 py-2">
+              <dt className="shrink-0 pt-px text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                {typeof c.label === 'string' ? c.label : c.title}
+              </dt>
+              <dd className="min-w-0 break-words text-right text-xs text-slate-200 [&>*]:justify-end">
+                {show(c, row, i)}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {actions && (
+        <div className="mt-3 empty:hidden [&>div]:flex [&>div]:flex-wrap [&>div]:justify-stretch [&>div]:gap-2 [&_button]:flex-1">
+          {show(actions, row, i)}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1149,6 +2158,12 @@ export function DataTable({
   onFilterClear,
   onFilterApply,
   filterActive = false,
+  // Render the filters in a panel under the search bar instead of behind the
+  // drawer button, so every filter is visible and combinable at a glance.
+  inlineFilters = false,
+  // Extra controls (e.g. a date-range bar) shown in the search row, to the
+  // right of the search box.
+  toolbar,
   serialNumber = true,
   noun = 'record',
   paginate = true,
@@ -1160,11 +2175,37 @@ export function DataTable({
   selectedIds,
   onSelectionChange,
   rowId = (row) => row.id,
+  // Opens the row when the click is on the row itself. Controls inside the row
+  // (buttons, inputs, links) keep their own click.
+  onRowClick,
+  // Tighter header and cell padding. Long titles stop setting the column
+  // width, so more columns fit in the viewport.
+  compact = false,
   // Totals row. Rendered when any column defines `footer(pageRows, allRows)`:
   // `pageRows` are the rows on screen, `allRows` every row that survived
   // search/filters across all pages. The first cell falls back to this label.
   footerLabel = 'Total',
+  // Keep the column headings in view while the rows scroll (the table body
+  // gets its own scroll area, capped to the viewport).
+  stickyHeader = false,
+  // Height of the scroll area when stickyHeader is on. Pages with other pinned
+  // content above the table (e.g. Bet History's summary) pass a shorter one.
+  scrollHeight = 'max-h-[calc(100dvh-13rem)]',
+  // Full-width totals bar under the table (all screen sizes):
+  // `summaryBar(pageRows, allRows)`. Use it instead of a column `footer`
+  // when a total needs more than one value.
+  summaryBar,
+  // Optional phone layout: `mobileCard(row, index)` renders each row as a card
+  // below the md breakpoint; the full table is shown from md up.
+  mobileCard,
+  // Rendered inside a parent card (ResultTable): no second border or rounding.
+  embedded = false,
 }) {
+  // `mobileCard="auto"` derives the phone card from the columns.
+  const cardFn = useMemo(
+    () => (mobileCard === 'auto' ? autoMobileCard(columns) : mobileCard),
+    [mobileCard, columns],
+  );
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [showFilters, setShowFilters] = useState(false);
@@ -1206,14 +2247,15 @@ export function DataTable({
         ? [
           {
             key: '__sl_no',
-            label: 'Sl. No.',
+            label: compact ? '#' : 'Sl. No.',
+            title: compact ? 'Serial number' : undefined,
             sortable: false,
             render: (_r, i) => <span className="text-slate-400">{i + 1}</span>,
           },
           ...columns,
         ]
         : columns,
-    [serialNumber, columns],
+    [serialNumber, compact, columns],
   );
 
   const setColFilter = (key, value) => {
@@ -1242,6 +2284,7 @@ export function DataTable({
       filterableCols.filter((c) => {
         const v = colFilters[c.key];
         if (c.filter === 'date') return v && (v.from || v.to);
+        if (c.filter === 'range') return v && (v.min !== '' && v.min != null || v.max !== '' && v.max != null);
         return v != null && v !== '';
       }),
     [filterableCols, colFilters],
@@ -1267,6 +2310,18 @@ export function DataTable({
           if (Number.isNaN(d.getTime())) return false;
           if (from && d < from) return false;
           if (to && d > to) return false;
+          return true;
+        });
+      } else if (col.filter === 'range') {
+        const min = v.min !== '' && v.min != null ? Number(v.min) : null;
+        const max = v.max !== '' && v.max != null ? Number(v.max) : null;
+        out = out.filter((row) => {
+          const raw = acc(row);
+          if (raw == null || raw === '') return false;
+          const n = Number(raw);
+          if (Number.isNaN(n)) return false;
+          if (min != null && n < min) return false;
+          if (max != null && n > max) return false;
           return true;
         });
       } else if (col.filter === 'text') {
@@ -1415,6 +2470,27 @@ export function DataTable({
             </Field>
           );
         }
+        if (col.filter === 'range') {
+          const v = colFilters[col.key] ?? {};
+          return (
+            <Field key={col.key} label={label}>
+              <div className="grid grid-cols-2 gap-2">
+                <Input
+                  type="number"
+                  placeholder="Min"
+                  value={v.min ?? ''}
+                  onChange={(e) => setColFilter(col.key, { ...v, min: e.target.value })}
+                />
+                <Input
+                  type="number"
+                  placeholder="Max"
+                  value={v.max ?? ''}
+                  onChange={(e) => setColFilter(col.key, { ...v, max: e.target.value })}
+                />
+              </div>
+            </Field>
+          );
+        }
         if (col.filter === 'text') {
           return (
             <Field key={col.key} label={label}>
@@ -1447,9 +2523,17 @@ export function DataTable({
 
   const searchBar = (searchable || hasFilterUi) ? (
     <div className="rounded-xl border border-slate-800 bg-slate-900 p-2">
-      <div className="flex items-center gap-2">
+      {/* Inline filters can outgrow one row, so that row wraps and the search
+          keeps a usable width instead of being squeezed to nothing. */}
+      <div
+        className={
+          inlineFilters
+            ? 'flex flex-col gap-2 xl:flex-row xl:items-center'
+            : 'flex flex-wrap items-center gap-2'
+        }
+      >
         {searchable && (
-          <div className="relative flex-1">
+          <div className={`relative min-w-0 flex-1 ${inlineFilters ? 'xl:min-w-[16rem]' : 'min-w-[10rem]'}`}>
             <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
               value={query}
@@ -1468,7 +2552,7 @@ export function DataTable({
               }}
               onBlur={commitQuery}
               placeholder={searchPlaceholder}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-9 text-sm text-white placeholder-slate-500 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-9 text-base text-white sm:text-sm placeholder-slate-500 transition focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
             />
             {query && (
               <button
@@ -1490,13 +2574,57 @@ export function DataTable({
             )}
           </div>
         )}
-        {hasFilterUi && (
+        {toolbar && (
+          <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+            {toolbar}
+          </div>
+        )}
+        {inlineFilters && hasFilterUi && (
+          <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center xl:flex-nowrap">
+            {filterBody}
+          </div>
+        )}
+        {/* Apply + Clear as one joined control: indigo Apply (check icon) with a
+            square ✕ attached. ✕ is dimmed while no filter is applied and shows
+            a dot once one is. Full width on phones (Apply grows). */}
+        {inlineFilters && (onFilterApply || ((filterActiveResolved || onFilterApply) && clearAll)) && (
+        <div className="flex w-full shrink-0 items-stretch overflow-hidden rounded-lg border border-indigo-500/60 sm:w-auto">
+        {inlineFilters && onFilterApply && (
+          <button
+            type="button"
+            onClick={() => {
+              setPage(0);
+              onFilterApply();
+            }}
+            className="inline-flex flex-1 items-center justify-center gap-1.5 bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 sm:flex-none"
+          >
+            <Check className="h-4 w-4" /> Apply
+          </button>
+        )}
+        {inlineFilters && (filterActiveResolved || onFilterApply) && clearAll && (
+          <button
+            type="button"
+            onClick={clearAll}
+            disabled={!filterActiveResolved}
+            aria-label="Clear filters"
+            title="Clear filters"
+            className={`relative inline-flex w-11 shrink-0 items-center justify-center bg-slate-950 text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-slate-950 ${onFilterApply ? 'border-l border-indigo-500/60' : ''}`}
+          >
+            <X className="h-4 w-4" />
+            {filterActiveResolved && (
+              <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-indigo-400" aria-hidden />
+            )}
+          </button>
+        )}
+        </div>
+        )}
+        {hasFilterUi && !inlineFilters && (
           <button
             type="button"
             onClick={() => setShowFilters(true)}
-            className={`relative inline-flex shrink-0 items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition ${showFilters || filterActiveResolved
-                ? 'border-indigo-500 bg-indigo-500/10 text-indigo-300'
-                : 'border-slate-700 text-slate-200 hover:border-slate-600 hover:bg-slate-800'
+            className={`relative inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition ${toolbar ? 'max-sm:w-full' : ''} ${showFilters || filterActiveResolved
+              ? 'border-indigo-500 bg-indigo-500/10 text-indigo-300'
+              : 'border-slate-700 text-slate-200 hover:border-slate-600 hover:bg-slate-800'
               }`}
           >
             <SlidersHorizontal className="h-4 w-4" /> Filters
@@ -1515,10 +2643,10 @@ export function DataTable({
     return (
       <div className="space-y-3">
         {(searchable || hasFilterUi) &&
-          (searchingServer ? searchBar : (
+          (searchingServer || toolbar ? searchBar : (
             <div className="h-14 w-full animate-pulse rounded-xl bg-slate-800" />
           ))}
-        <TableSkeleton cols={displayColumns.length} />
+        <TableSkeleton cols={displayColumns.length} plain={embedded} />
       </div>
     );
   }
@@ -1535,6 +2663,7 @@ export function DataTable({
           </div>
         ) : (
           <EmptyState
+            plain={embedded}
             icon={emptyIcon}
             title={trimmedQuery ? `No matches for “${trimmedQuery}”` : emptyMessage}
             hint={
@@ -1548,33 +2677,64 @@ export function DataTable({
         )
       ) : (
         <>
-          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
-            <table className="w-full border-collapse text-left text-sm">
+          {cardFn && (
+            <div className={embedded ? 'divide-y divide-slate-800 md:hidden' : 'space-y-2 md:hidden'}>
+              {pageRows.map((row, i) => (
+                <div
+                  key={row.id ?? i}
+                  onClick={
+                    onRowClick
+                      ? (e) => {
+                        if (e.target.closest('button, a, input, select, textarea, label')) return;
+                        onRowClick(row);
+                      }
+                      : undefined
+                  }
+                  className={`${embedded ? 'px-4 py-3' : 'rounded-xl border border-slate-800 bg-slate-900 p-3'} transition ${onRowClick ? 'cursor-pointer active:bg-slate-800/60' : ''}`}
+                >
+                  {cardFn(row, safePage * perPage + i)}
+                </div>
+              ))}
+            </div>
+          )}
+          <div
+            className={`overflow-x-auto overscroll-x-contain ${embedded ? '' : 'rounded-xl border border-slate-800'} bg-slate-900 ${cardFn ? 'hidden md:block' : ''} ${stickyHeader ? `${scrollHeight} overflow-y-auto` : ''}`}
+          >
+            <table className={`w-full border-collapse text-left ${compact ? 'text-[13px]' : 'text-[13px] sm:text-sm'}`}>
               <thead>
-                <tr className="border-b border-slate-800 bg-slate-950/40">
+                <tr className={`border-b border-slate-800 ${stickyHeader ? '' : 'bg-slate-950/40'}`}>
                   {displayColumns.map((col) => {
                     const sortable = isSortable(col);
                     const active = sort.key === col.key;
                     const alignCls =
                       col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : '';
+                    const headPad = compact
+                      ? 'px-2 py-1.5 text-[10px] font-semibold uppercase tracking-normal leading-tight'
+                      : 'whitespace-nowrap px-3 py-2.5 text-[11px] font-semibold uppercase tracking-wider sm:px-4 sm:py-3 sm:text-xs';
+                    const stickCls = [
+                      stickyHeader ? 'sticky top-0 bg-slate-950 shadow-[inset_0_-1px_0_rgb(30_41_59)]' : '',
+                      col.sticky ? 'sticky left-0 bg-slate-950 shadow-[inset_-1px_0_0_rgb(30_41_59)]' : '',
+                      col.sticky && stickyHeader ? 'z-30' : stickyHeader || col.sticky ? 'z-20' : '',
+                    ].join(' ');
                     return (
                       <th
                         key={col.key}
+                        title={col.title}
                         onClick={sortable ? () => toggleSort(col) : undefined}
-                        className={`whitespace-nowrap px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500 ${alignCls} ${sortable ? 'cursor-pointer select-none transition hover:text-slate-300' : ''
+                        className={`${headPad} text-slate-500 ${alignCls} ${stickCls} ${sortable ? 'cursor-pointer select-none transition hover:text-slate-300' : ''
                           }`}
                       >
-                        <span className="inline-flex items-center gap-1.5">
+                        <span className={`inline-flex items-center ${compact ? 'gap-0.5' : 'gap-1.5'}`}>
                           {col.label}
                           {sortable &&
                             (active ? (
                               sort.dir === 'asc' ? (
-                                <ChevronUp className="h-3.5 w-3.5 text-indigo-400" />
+                                <ChevronUp className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} text-indigo-400`} />
                               ) : (
-                                <ChevronDown className="h-3.5 w-3.5 text-indigo-400" />
+                                <ChevronDown className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} text-indigo-400`} />
                               )
                             ) : (
-                              <ChevronsUpDown className="h-3.5 w-3.5 text-slate-600" />
+                              <ChevronsUpDown className={`${compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} text-slate-600`} />
                             ))}
                         </span>
                       </th>
@@ -1586,16 +2746,25 @@ export function DataTable({
                 {pageRows.map((row, i) => (
                   <tr
                     key={row.id ?? i}
-                    className="border-b border-slate-800/70 transition last:border-0 hover:bg-slate-800/40"
+                    onClick={
+                      onRowClick
+                        ? (e) => {
+                          if (e.target.closest('button, a, input, select, textarea, label')) return;
+                          onRowClick(row);
+                        }
+                        : undefined
+                    }
+                    className={`group border-b border-slate-800/70 transition last:border-0 hover:bg-slate-800/40 ${onRowClick ? 'cursor-pointer' : ''
+                      }`}
                   >
                     {displayColumns.map((col) => (
                       <td
                         key={col.key}
-                        className={`px-4 py-3.5 align-middle text-slate-200 ${col.align === 'right'
-                            ? 'text-right'
-                            : col.align === 'center'
-                              ? 'text-center'
-                              : ''
+                        className={`${compact ? 'px-2 py-2' : 'px-3 py-2.5 sm:px-4 sm:py-3.5'} ${col.sticky ? 'sticky left-0 z-10 bg-slate-900 shadow-[inset_-1px_0_0_rgb(30_41_59)] transition group-hover:bg-[#172033]' : ''} align-middle text-slate-200 ${col.align === 'right'
+                          ? 'text-right'
+                          : col.align === 'center'
+                            ? 'text-center'
+                            : ''
                           }`}
                       >
                         {col.render
@@ -1612,17 +2781,17 @@ export function DataTable({
                     {displayColumns.map((col, ci) => (
                       <td
                         key={col.key}
-                        className={`whitespace-nowrap px-4 py-3.5 align-middle font-semibold text-slate-200 ${col.align === 'right'
-                            ? 'text-right'
-                            : col.align === 'center'
-                              ? 'text-center'
-                              : ''
+                        className={`whitespace-nowrap ${compact ? 'px-2 py-2' : 'px-3 py-2.5 sm:px-4 sm:py-3.5'} ${stickyHeader ? 'sticky bottom-0 bg-slate-950 shadow-[inset_0_1px_0_rgb(51_65_85)]' : ''} ${col.sticky ? `sticky left-0 ${stickyHeader ? 'z-30' : 'z-10'} bg-slate-950` : stickyHeader ? 'z-20' : ''} align-middle font-semibold text-slate-200 ${col.align === 'right'
+                          ? 'text-right'
+                          : col.align === 'center'
+                            ? 'text-center'
+                            : ''
                           }`}
                       >
                         {col.footer ? (
                           col.footer(pageRows, sorted)
                         ) : ci === 0 ? (
-                          <span className="text-xs uppercase tracking-wider text-slate-400">{footerLabel}</span>
+                          <span className={`uppercase text-slate-400 ${compact ? 'text-[10px] tracking-normal' : 'text-xs tracking-wider'}`}>{footerLabel}</span>
                         ) : null}
                       </td>
                     ))}
@@ -1631,6 +2800,8 @@ export function DataTable({
               )}
             </table>
           </div>
+
+          {summaryBar ? summaryBar(pageRows, sorted) : null}
 
           {paginate && (
             <Pagination
@@ -1649,7 +2820,7 @@ export function DataTable({
         </>
       )}
 
-      {hasFilterUi && (
+      {hasFilterUi && !inlineFilters && (
         <FilterDrawer
           open={showFilters}
           onClose={() => setShowFilters(false)}
@@ -1716,15 +2887,32 @@ export function useAdminData(fetcher, deps = []) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // Only the newest request may answer, or a slow response to an earlier filter
+  // overwrites the one on screen.
+  const latest = useRef(0);
 
-  const reload = () => {
+  // `reload({ silent: true })` refetches behind the rows already on screen:
+  // no skeleton, and a failure keeps them rather than showing an error. Used
+  // when a notification says the list has changed.
+  const reload = (options) => {
     if (!fetcher) return;
-    setLoading(true);
-    setError(null);
+    const silent = options?.silent === true;
+    const request = ++latest.current;
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     adminApi(fetcher)
-      .then(setData)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .then((result) => {
+        if (request === latest.current) setData(result);
+      })
+      .catch((e) => {
+        if (request === latest.current && !silent) setError(e.message);
+      })
+      .finally(() => {
+        // Also after a silent reload: it may have overtaken a loud one.
+        if (request === latest.current) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -1735,27 +2923,7 @@ export function useAdminData(fetcher, deps = []) {
   return { data, loading, error, reload, setData };
 }
 
-export const money = (n) =>
-  `USDT ${(Number(n || 0) / 100).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-
-/** Already-converted bet amounts (API already divided stored units by 100). */
-export const usd = (n) =>
-  `USDT ${Number(n || 0).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-
-/** Stored ledger units shown as USDT on bet screens. */
-export const usdStored = (n) =>
-  `USDT ${(Number(n || 0) / 100).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-
-export const usdt = usdStored;
+export const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN')}`;
 // Dates are shown in full across the console — day, month, year and a
 // wall-clock time down to the second. Ops and finance reconcile against these
 // strings, and a stamp rounded to the minute loses the ordering of events that

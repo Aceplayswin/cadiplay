@@ -1,10 +1,13 @@
 'use client';
 
-import { useCallback, useMemo, useState } from 'react';
-import { Users, Eye, Wallet, PlusCircle, MinusCircle, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Users, Wallet, PlusCircle, MinusCircle, UserPlus, ChevronUp } from 'lucide-react';
 import { adminApi } from '@/services/adminApi';
 import PlayerProfileModal from '@/components/admin/PlayerProfileModal';
 import {
+  DateRangeInput,
+  ADJUSTMENT_WALLETS,
   AdminShell,
   DataTable,
   StatusBadge,
@@ -15,19 +18,90 @@ import {
   Input,
   toast,
   useAdminData,
-  money,
-  fmtDate,
+  inr,
+  fmtDateOnly,
+  fmtTime,
 } from '@/components/admin/AdminShell';
+
+const money = (n) =>
+  `₹${Number(n || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+
+function Money({ value, tone = 'plain' }) {
+  const amount = Number(value || 0);
+  const color =
+    tone === 'pl'
+      ? amount > 0
+        ? 'text-emerald-400'
+        : amount < 0
+          ? 'text-rose-400'
+          : 'text-slate-300'
+      : tone === 'win' && amount > 0
+        ? 'text-emerald-400'
+        : tone === 'loss' && amount > 0
+          ? 'text-rose-400'
+          : 'text-slate-200';
+  // Zeros are dimmed so the figures that matter stand out in a wide grid.
+  const shade = amount === 0 ? 'text-slate-600' : color;
+  return <span className={`whitespace-nowrap tabular-nums ${shade}`}>{money(amount)}</span>;
+}
+
+function userHeading(r) {
+  const username = r.username || '';
+  const name = r.full_name && r.full_name !== username ? r.full_name : '';
+  return name ? `${name} (${username || '—'})` : username || '—';
+}
+
+function userAffiliate(r) {
+  const name = r.affiliate_name || r.agent_name;
+  return name ? { name, code: r.affiliate_name ? r.affiliate_code : null } : null;
+}
+
+// Figures shown on each phone card, in reading order.
+const CARD_FIGURES = [
+  ['deposits', 'Deposits'],
+  ['withdrawals', 'W/D'],
+  ['bonus_given', 'Bonus'],
+  ['total_bet', 'Bet'],
+  ['winning', 'Win', 'win'],
+  ['loss', 'Loss', 'loss'],
+  ['casino_pl', 'Casino P/L', 'pl'],
+  ['sports_pl', 'Sports P/L', 'pl'],
+  ['affiliate_earning', 'Aff. earn'],
+];
+
+function sumFooter(key, tone) {
+  return (_pageRows, allRows) => (
+    <Money
+      tone={tone}
+      value={(allRows || []).reduce((sum, row) => sum + Number(row[key] || 0), 0)}
+    />
+  );
+}
+
+// Phone totals bar: the first three are always on screen, the rest open with
+// "More". Same keys and tones as the desktop footer (sumFooter).
+const BAR_TOTALS = [
+  ['main_balance', 'Balance'],
+  ['deposits', 'Deposits'],
+  ['withdrawals', 'W/D'],
+  ['bonus_given', 'Bonus'],
+  ['total_bet', 'Bet'],
+  ['winning', 'Win', 'win'],
+  ['loss', 'Loss', 'loss'],
+  ['affiliate_earning', 'Aff. earn'],
+  ['casino_bet', 'Casino'],
+  ['casino_pl', 'Cas. P/L', 'pl'],
+  ['sports_bet', 'Sports'],
+  ['sports_pl', 'Sp. P/L', 'pl'],
+];
 
 const emptySearch = {
   dateFrom: '',
   dateTo: '',
-  userId: '',
   affiliateId: '',
-  username: '',
-  fullName: '',
-  phone: '',
-  ip: '',
 };
 
 function usersListPath(applied, serverQuery) {
@@ -35,12 +109,7 @@ function usersListPath(applied, serverQuery) {
   if (serverQuery) params.set('search', serverQuery);
   if (applied.dateFrom) params.set('dateFrom', applied.dateFrom);
   if (applied.dateTo) params.set('dateTo', applied.dateTo);
-  if (applied.userId.trim()) params.set('userId', applied.userId.trim());
-  if (applied.affiliateId.trim()) params.set('affiliateId', applied.affiliateId.trim());
-  if (applied.username.trim()) params.set('username', applied.username.trim());
-  if (applied.fullName.trim()) params.set('fullName', applied.fullName.trim());
-  if (applied.phone.trim()) params.set('phone', applied.phone.trim());
-  if (applied.ip.trim()) params.set('ip', applied.ip.trim());
+  if (applied.affiliateId) params.set('affiliateId', applied.affiliateId);
   const qs = params.toString();
   return `/api/v1/admin/users${qs ? `?${qs}` : ''}`;
 }
@@ -59,6 +128,12 @@ export default function AdminUsersPage() {
     [applied, serverQuery],
   );
   const { data: users, loading, reload } = useAdminData(listPath, [listPath]);
+  // `view=options`: names for the filter only, without each affiliate's
+  // lifetime player money figures (which the full list computes).
+  const { data: affiliateData } = useAdminData('/api/v1/admin/affiliates?limit=1000&view=options');
+  const affiliates = Array.isArray(affiliateData)
+    ? affiliateData
+    : affiliateData?.records ?? [];
 
   const setDraftField = (key) => (e) =>
     setDraft((f) => ({ ...f, [key]: e.target.value }));
@@ -78,6 +153,8 @@ export default function AdminUsersPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [adjustUser, setAdjustUser] = useState(null);
   const [adjustMode, setAdjustMode] = useState('add'); // 'add' | 'deduct'
+  // '' until the admin picks Real Money or Bonus Money; never preselected.
+  const [adjustWallet, setAdjustWallet] = useState('');
   const [adjustAmount, setAdjustAmount] = useState('');
   const [adjustNotes, setAdjustNotes] = useState('');
   const [busy, setBusy] = useState(false);
@@ -125,9 +202,15 @@ export default function AdminUsersPage() {
     }
   };
 
+  const adjustWalletMeta = ADJUSTMENT_WALLETS.find((w) => w.value === adjustWallet) ?? null;
+  const adjustCurrentBalance = adjustWalletMeta
+    ? Number(adjustUser?.[adjustWalletMeta.balanceKey]) || 0
+    : null;
+
   const openAdjust = (user) => {
     setAdjustUser(user);
     setAdjustMode('add');
+    setAdjustWallet('');
     setAdjustAmount('');
     setAdjustNotes('');
   };
@@ -156,6 +239,20 @@ export default function AdminUsersPage() {
       setDetail(null);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  // Re-read the open profile in place — no skeleton, so its tables keep their
+  // page — after something inside it moved money (a round result set by hand).
+  const refreshDetail = async () => {
+    const userId = detail?.id;
+    if (!userId) return;
+    reload();
+    try {
+      const data = await adminApi(`/api/v1/admin/users/${userId}`);
+      setDetail((d) => (d?.id === userId ? data : d));
+    } catch (e) {
+      toast.error(e.message);
     }
   };
 
@@ -262,6 +359,10 @@ export default function AdminUsersPage() {
 
   const submitAdjust = async (e) => {
     e.preventDefault();
+    if (!adjustWalletMeta) {
+      toast.error('Choose the wallet: Real Money or Bonus Money');
+      return;
+    }
     const magnitude = Math.abs(parseFloat(adjustAmount) || 0);
     if (!magnitude) {
       toast.error('Enter an amount greater than 0');
@@ -272,9 +373,15 @@ export default function AdminUsersPage() {
     try {
       await adminApi(`/api/v1/admin/users/${adjustUser.id}/wallet/adjust`, {
         method: 'POST',
-        body: JSON.stringify({ amount: signedAmount, notes: adjustNotes }),
+        body: JSON.stringify({
+          amount: signedAmount,
+          notes: adjustNotes,
+          wallet_category: adjustWalletMeta.value,
+        }),
       });
-      toast.success(adjustMode === 'deduct' ? `USDT ${magnitude} deducted` : `USDT ${magnitude} added`);
+      toast.success(
+        `${inr(magnitude)} ${adjustMode === 'deduct' ? 'deducted from' : 'added to'} ${adjustWalletMeta.label}`,
+      );
       setAdjustUser(null);
       setAdjustAmount('');
       setAdjustNotes('');
@@ -286,47 +393,176 @@ export default function AdminUsersPage() {
     }
   };
 
+  // Phone totals bar. Portalled to <body>: AdminShell's <main> keeps a
+  // transform from its fade-in animation, which would pin a `fixed` child to
+  // <main> instead of the screen.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  const [totalsOpen, setTotalsOpen] = useState(false);
+  const totals = useMemo(() => {
+    const out = {};
+    BAR_TOTALS.forEach(([key]) => {
+      out[key] = (users || []).reduce((sum, row) => sum + Number(row[key] || 0), 0);
+    });
+    return out;
+  }, [users]);
+  const totalCell = ([key, label, tone]) => (
+    <div key={key} className="min-w-0 px-3 py-2">
+      <dt className="truncate text-[10px] font-semibold uppercase tracking-wider text-slate-500">{label}</dt>
+      <dd className="truncate text-sm font-bold">
+        <Money value={totals[key]} tone={tone} />
+      </dd>
+    </div>
+  );
+
   const columns = [
     {
-      key: 'created_at',
-      label: 'Signup Date',
-      render: (r) => fmtDate(r.created_at),
+      key: 'username',
+      label: 'User',
+      title: 'Name, username and mobile',
+      sticky: true,
+      render: (r) => (
+        <div className="max-w-[15rem]">
+          <div className="truncate font-semibold text-white" title={userHeading(r)}>
+            {userHeading(r)}
+          </div>
+          <div className="whitespace-nowrap font-mono text-[11px] text-slate-500">
+            {r.phone || '—'}
+          </div>
+        </div>
+      ),
+      sortValue: (r) => r.username || r.full_name || '',
     },
     {
-      key: 'username',
-      label: 'Username',
+      key: 'affiliate_name',
+      label: 'Affiliate',
+      title: 'Affiliate / sponsor',
+      render: (r) => {
+        const aff = userAffiliate(r);
+        if (!aff) return <span className="text-slate-600">—</span>;
+        return (
+          <div className="max-w-[10rem] whitespace-nowrap">
+            <div className="truncate font-medium text-sky-300" title={aff.name}>{aff.name}</div>
+            {aff.code ? <div className="font-mono text-[11px] text-slate-500">{aff.code}</div> : null}
+          </div>
+        );
+      },
+      sortValue: (r) => r.affiliate_name || r.agent_name || '',
+    },
+    {
+      key: 'created_at',
+      label: 'Created',
+      title: 'Created date and time',
       render: (r) => (
-        <span className="font-mono text-sm text-slate-300">{r.username || '—'}</span>
+        <div className="whitespace-nowrap text-xs leading-tight text-slate-300">
+          <div>{fmtDateOnly(r.created_at)}</div>
+          <div className="text-slate-500">{fmtTime(r.created_at)}</div>
+        </div>
       ),
     },
-    { key: 'full_name', label: 'Full Name', render: (r) => r.full_name || '—' },
-    { key: 'country_code', label: 'Country', render: (r) => r.country_code || '—' },
     {
       key: 'ip',
       label: 'IP',
-      render: (r) => <span className="font-mono text-xs">{r.ip || '—'}</span>,
+      title: 'IP address',
+      render: (r) => <span className="whitespace-nowrap font-mono text-xs">{r.ip || '—'}</span>,
     },
-    { key: 'phone', label: 'Phone', render: (r) => r.phone || '—' },
-    {
-      key: 'created_by_type',
-      label: 'Created By',
-      render: (r) => <StatusBadge status={r.created_by_type} />,
-    },
-    { key: 'affiliate_id', label: 'Affiliate ID', render: (r) => r.affiliate_id ?? '—' },
-    { key: 'agent_name', label: 'Agent Name', render: (r) => r.agent_name || '—' },
     {
       key: 'main_balance',
       label: 'Balance',
-      render: (r) => money((r.main_balance || 0) + (r.bonus_balance || 0)),
+      align: 'right',
+      render: (r) => <Money value={r.main_balance} />,
+      footer: sumFooter('main_balance'),
+    },
+    {
+      key: 'deposits',
+      label: 'Deposits',
+      align: 'right',
+      render: (r) => <Money value={r.deposits} />,
+      footer: sumFooter('deposits'),
+    },
+    {
+      key: 'bonus_given',
+      label: 'Bonus',
+      align: 'right',
+      render: (r) => <Money value={r.bonus_given} />,
+      footer: sumFooter('bonus_given'),
+    },
+    {
+      key: 'withdrawals',
+      label: 'W/D',
+      title: 'Withdraws',
+      align: 'right',
+      render: (r) => <Money value={r.withdrawals} />,
+      footer: sumFooter('withdrawals'),
+    },
+    {
+      key: 'total_bet',
+      label: 'Bet',
+      title: 'Total bet',
+      align: 'right',
+      render: (r) => <Money value={r.total_bet} />,
+      footer: sumFooter('total_bet'),
+    },
+    {
+      key: 'winning',
+      label: 'Win',
+      title: 'Winning',
+      align: 'right',
+      render: (r) => <Money value={r.winning} tone="win" />,
+      footer: sumFooter('winning', 'win'),
+    },
+    {
+      key: 'loss',
+      label: 'Loss',
+      align: 'right',
+      render: (r) => <Money value={r.loss} tone="loss" />,
+      footer: sumFooter('loss', 'loss'),
+    },
+    {
+      key: 'affiliate_earning',
+      label: 'Aff. earn',
+      title: 'Affiliate earning',
+      align: 'right',
+      render: (r) => <Money value={r.affiliate_earning} />,
+      footer: sumFooter('affiliate_earning'),
+    },
+    {
+      key: 'casino_bet',
+      label: 'Casino',
+      title: 'Casino bet',
+      align: 'right',
+      render: (r) => <Money value={r.casino_bet} />,
+      footer: sumFooter('casino_bet'),
+    },
+    {
+      key: 'casino_pl',
+      label: 'Cas. P/L',
+      title: 'Casino P/L',
+      align: 'right',
+      render: (r) => <Money value={r.casino_pl} tone="pl" />,
+      footer: sumFooter('casino_pl', 'pl'),
+    },
+    {
+      key: 'sports_bet',
+      label: 'Sports',
+      title: 'Sports bet',
+      align: 'right',
+      render: (r) => <Money value={r.sports_bet} />,
+      footer: sumFooter('sports_bet'),
+    },
+    {
+      key: 'sports_pl',
+      label: 'Sp. P/L',
+      title: 'Sports P/L',
+      align: 'right',
+      render: (r) => <Money value={r.sports_pl} tone="pl" />,
+      footer: sumFooter('sports_pl', 'pl'),
     },
     {
       key: 'actions',
       label: 'Action',
       render: (r) => (
-        <div className="flex justify-end gap-1.5">
-          <Button variant="secondary" size="sm" icon={Eye} onClick={() => openDetail(r.id)}>
-            View
-          </Button>
+        <div className="flex justify-end">
           <Button variant="ghost" size="sm" icon={Wallet} onClick={() => openAdjust(r)}>
             Adjust
           </Button>
@@ -352,34 +588,83 @@ export default function AdminUsersPage() {
       <DataTable
         columns={columns}
         rows={users}
-        filters={
-          <div className="space-y-4">
-            <Field label="Signup Date">
-              <div className="flex items-center gap-2">
-                <Input type="date" value={draft.dateFrom} onChange={setDraftField('dateFrom')} />
-                <span className="text-slate-500">–</span>
-                <Input type="date" value={draft.dateTo} onChange={setDraftField('dateTo')} />
+        compact
+        stickyHeader
+        onRowClick={(row) => openDetail(row.id)}
+        mobileCard={(r, i) => {
+          const aff = userAffiliate(r);
+          return (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-white">{userHeading(r)}</p>
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                    {r.phone || '—'}
+                    {r.ip ? ` · ${r.ip}` : ''}
+                  </p>
+                </div>
+                <div className="shrink-0 text-right">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Balance</p>
+                  <p className="text-sm font-bold">
+                    <Money value={r.main_balance} />
+                  </p>
+                </div>
               </div>
-            </Field>
-            <Field label="User ID">
-              <Input value={draft.userId} onChange={setDraftField('userId')} />
-            </Field>
-            <Field label="Affiliate ID">
-              <Input value={draft.affiliateId} onChange={setDraftField('affiliateId')} />
-            </Field>
-            <Field label="Username">
-              <Input value={draft.username} onChange={setDraftField('username')} />
-            </Field>
-            <Field label="Full Name">
-              <Input value={draft.fullName} onChange={setDraftField('fullName')} />
-            </Field>
-            <Field label="Phone Number">
-              <Input value={draft.phone} onChange={setDraftField('phone')} />
-            </Field>
-            <Field label="IP Address">
-              <Input value={draft.ip} onChange={setDraftField('ip')} />
-            </Field>
-          </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                <span>
+                  {fmtDateOnly(r.created_at)} · {fmtTime(r.created_at)}
+                </span>
+                {aff && (
+                  <span className="min-w-0 truncate text-sky-300">
+                    {aff.name}
+                    {aff.code ? <span className="ml-1 font-mono text-slate-500">{aff.code}</span> : null}
+                  </span>
+                )}
+              </div>
+              <dl className="mt-3 grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-slate-800 bg-slate-800">
+                {CARD_FIGURES.map(([key, label, tone]) => (
+                  <div key={key} className="min-w-0 bg-slate-950 px-2 py-1.5">
+                    <dt className="truncate text-[10px] uppercase tracking-wide text-slate-500">{label}</dt>
+                    <dd className="truncate text-xs font-semibold">
+                      <Money value={r[key]} tone={tone} />
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">#{i + 1} · Tap for details</span>
+                <Button variant="secondary" size="sm" icon={Wallet} onClick={() => openAdjust(r)}>
+                  Adjust
+                </Button>
+              </div>
+            </>
+          );
+        }}
+        inlineFilters
+        filters={
+          <>
+            <Select
+              aria-label="Affiliate"
+              value={draft.affiliateId}
+              onChange={setDraftField('affiliateId')}
+              className="sm:w-52 sm:flex-none"
+            >
+              <option value="">All affiliates</option>
+              {affiliates.map((affiliate) => (
+                <option key={affiliate.id} value={affiliate.id}>
+                  {affiliate.name || affiliate.email || `Affiliate ${affiliate.id}`}
+                  {affiliate.code ? ` (${affiliate.code})` : ''}
+                </option>
+              ))}
+            </Select>
+            <DateRangeInput
+              label="Signup"
+              from={draft.dateFrom}
+              to={draft.dateTo}
+              onFromChange={setDraftField('dateFrom')}
+              onToChange={setDraftField('dateTo')}
+            />
+          </>
         }
         filterActive={searchActive}
         onFilterApply={() => setApplied(draft)}
@@ -400,7 +685,6 @@ export default function AdminUsersPage() {
         emptyIcon={Users}
         emptyMessage="No users yet"
         emptyHint="Registered players will appear here."
-        filterSubtitle="Combine any filters to narrow the list"
       />
 
       {/* Create user modal */}
@@ -468,6 +752,40 @@ export default function AdminUsersPage() {
       </Modal>
 
       {/* Player profile popup — the full reference player screen */}
+      {/* Phone: money totals fixed to the bottom of the screen (DataTable
+          footers don't render in mobile cards). Three headline totals, the
+          rest behind "More". The spacer keeps the last card and pager clear. */}
+      {users && users.length > 0 && (
+        <>
+          <div className="h-20 md:hidden" aria-hidden />
+          {mounted && createPortal(
+            <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-700 bg-slate-950/95 pb-[env(safe-area-inset-bottom)] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] backdrop-blur md:hidden">
+              {totalsOpen && (
+                <dl className="grid max-h-[45dvh] grid-cols-3 divide-x divide-y divide-slate-800 overflow-y-auto border-b border-slate-800">
+                  {BAR_TOTALS.slice(3).map(totalCell)}
+                </dl>
+              )}
+              <div className="flex items-stretch">
+                <dl className="grid min-w-0 flex-1 grid-cols-3 divide-x divide-slate-800">
+                  {BAR_TOTALS.slice(0, 3).map(totalCell)}
+                </dl>
+                <button
+                  type="button"
+                  onClick={() => setTotalsOpen((v) => !v)}
+                  aria-expanded={totalsOpen}
+                  aria-label={totalsOpen ? 'Show fewer totals' : 'Show all totals'}
+                  className="flex w-14 shrink-0 flex-col items-center justify-center gap-0.5 border-l border-slate-800 text-[10px] font-semibold uppercase tracking-wider text-indigo-300 transition hover:bg-slate-900"
+                >
+                  <ChevronUp className={`h-4 w-4 transition-transform ${totalsOpen ? 'rotate-180' : ''}`} />
+                  {totalsOpen ? 'Less' : 'More'}
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )}
+        </>
+      )}
+
       <PlayerProfileModal
         open={!!detail}
         detail={detail}
@@ -478,6 +796,7 @@ export default function AdminUsersPage() {
         onDuplicateAccounts={openDuplicates}
         onKickOut={kickOut}
         onFreeze={toggleFreeze}
+        onRefresh={refreshDetail}
       />
 
       {/* Wallet adjust modal */}
@@ -494,13 +813,14 @@ export default function AdminUsersPage() {
               form="adjust-form"
               type="submit"
               variant={adjustMode === 'deduct' ? 'danger' : 'success'}
-              disabled={busy}
+              disabled={busy || !adjustWalletMeta}
+              title={adjustWalletMeta ? undefined : 'Choose Real Money or Bonus Money first'}
             >
               {busy
                 ? 'Applying…'
-                : adjustMode === 'deduct'
-                ? 'Deduct money'
-                : 'Add money'}
+                : `${adjustMode === 'deduct' ? 'Deduct' : 'Add'} ${
+                    adjustWalletMeta ? adjustWalletMeta.label : 'money'
+                  }`}
             </Button>
           </>
         }
@@ -509,9 +829,48 @@ export default function AdminUsersPage() {
           <p className="text-sm text-slate-400">
             Adjusting balance for{' '}
             <span className="font-semibold text-white">{adjustUser?.full_name || adjustUser?.username}</span>
-            {' · current balance '}
-            <span className="font-semibold text-white">{money(adjustUser?.main_balance)}</span>
           </p>
+
+          {/* Mandatory: the adjustment is booked to the wallet chosen here and
+              no other, so nothing is preselected. */}
+          <Field label="Wallet (required)">
+            <div role="radiogroup" aria-label="Wallet" className="grid grid-cols-2 gap-2">
+              {ADJUSTMENT_WALLETS.map((w) => {
+                const selected = adjustWallet === w.value;
+                return (
+                  <button
+                    key={w.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setAdjustWallet(w.value)}
+                    className={`rounded-lg border px-3.5 py-2.5 text-left transition ${
+                      selected
+                        ? 'border-indigo-500/60 bg-indigo-500/15'
+                        : 'border-slate-700 hover:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`block text-sm font-semibold ${
+                        selected ? 'text-indigo-200' : 'text-slate-200'
+                      }`}
+                    >
+                      {w.label}
+                    </span>
+                    <span className="block text-xs text-slate-500">{w.hint}</span>
+                    <span className="mt-1 block text-xs tabular-nums text-slate-400">
+                      Balance {inr(adjustUser?.[w.balanceKey])}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {!adjustWalletMeta && (
+              <p className="mt-1.5 text-xs text-amber-400">
+                Choose Real Money or Bonus Money before adding or deducting.
+              </p>
+            )}
+          </Field>
 
           <Field label="Action">
             <div className="grid grid-cols-2 gap-2">
@@ -562,7 +921,7 @@ export default function AdminUsersPage() {
             </div>
           </Field>
 
-          {adjustAmount && !Number.isNaN(parseFloat(adjustAmount)) && (
+          {adjustWalletMeta && adjustAmount && !Number.isNaN(parseFloat(adjustAmount)) && (
             <div
               className={`rounded-lg border px-3.5 py-2.5 text-sm ${
                 adjustMode === 'deduct'
@@ -571,11 +930,13 @@ export default function AdminUsersPage() {
               }`}
             >
               {adjustMode === 'deduct' ? 'Deducting' : 'Adding'}{' '}
-              <span className="font-semibold">{money(Math.abs(parseFloat(adjustAmount) || 0))}</span>
+              <span className="font-semibold">{inr(Math.abs(parseFloat(adjustAmount) || 0))}</span>
+              {adjustMode === 'deduct' ? ' from ' : ' to '}
+              <span className="font-semibold">{adjustWalletMeta.label}</span>
               {' — new balance will be '}
               <span className="font-semibold">
-                {money(
-                  (Number(adjustUser?.main_balance) || 0) +
+                {inr(
+                  adjustCurrentBalance +
                     (adjustMode === 'deduct' ? -1 : 1) * Math.abs(parseFloat(adjustAmount) || 0)
                 )}
               </span>
@@ -742,7 +1103,7 @@ export default function AdminUsersPage() {
                     <td className="px-3 py-2.5 text-slate-300">{r.phone || '—'}</td>
                     <td className="px-3 py-2.5 font-mono text-xs text-slate-300">{r.signup_ip || '—'}</td>
                     <td className="px-3 py-2.5 text-slate-300">
-                      {money((r.main_balance || 0) + (r.bonus_balance || 0))}
+                      {inr((r.main_balance || 0) + (r.bonus_balance || 0))}
                     </td>
                     <td className="px-3 py-2.5"><StatusBadge status={r.account_status} /></td>
                     <td className="px-3 py-2.5 text-xs text-amber-400">{r.matched_on?.join(', ')}</td>

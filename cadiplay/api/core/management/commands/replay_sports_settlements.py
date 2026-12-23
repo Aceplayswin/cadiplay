@@ -5,7 +5,7 @@ when the bets were placed — and until the callback path read the provider's
 own result (``exchange_payout`` / ``bet_slip_settle`` / selection statuses),
 such a result was acked as a balance-sync ping and its stakes left Pending.
 The provider never resends a callback it was acked for, so those results only
-survive in ``game_callback_logs``.
+survive in ``logs/game_callbacks.log`` and its archives.
 
 This replays each one through the normal callback path, exactly as a
 redelivery would be handled. No money moves (a heartbeat carries none), and it

@@ -3,15 +3,23 @@
 // Theme3 Games (category listing) — shared games endpoint, cream style.
 
 import { useEffect, useState } from 'react';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { Play } from 'lucide-react';
 import { api } from '@/services/api';
-import { categoryFromSlug, playPath } from '@/lib/gameRoutes';
+
+const CATEGORY_MAP = {
+  lottery: 'lottery',
+  'live-casino': 'live_casino',
+  sports: 'sports',
+  slots: 'slots',
+  fantasy: 'fantasy',
+  ai: 'ai_games',
+};
 
 function GameTile({ game }) {
   return (
-    <Link href={playPath(game)} className="group flex flex-col text-left">
+    <Link href={`/play/${game.slug}`} className="group flex flex-col text-left">
       <span className="relative grid aspect-[3/4] place-items-center overflow-hidden rounded-2xl border border-black/[0.06] bg-gradient-to-br from-[#efe9f6] to-[#e2dcf0] shadow-sm">
         {game.thumbnail_url ? (
           // eslint-disable-next-line @next/next/no-img-element
@@ -32,26 +40,14 @@ function GameTile({ game }) {
 
 export default function Theme3Games() {
   const params = useParams();
-  const searchParams = useSearchParams();
-  const category = categoryFromSlug(params.category);
-  const q = (searchParams.get('q') ?? '').trim();
+  const category = CATEGORY_MAP[params.category] ?? params.category;
   const [games, setGames] = useState([]);
 
   useEffect(() => {
-    let active = true;
-    const url = `/api/v1/games?limit=200${
-      category && category !== 'all' ? `&category=${category}` : ''
-    }${q ? `&search=${encodeURIComponent(q)}` : ''}`;
-    api(url)
-      .then((data) => active && setGames(Array.isArray(data) ? data : []))
-      .catch(() => active && setGames([]));
-    return () => {
-      active = false;
-    };
-  }, [category, q]);
+    api(`/api/v1/games?category=${category}`).then(setGames).catch(() => setGames([]));
+  }, [category]);
 
-  const title =
-    q || (params.category === 'all' ? 'All Games' : params.category?.replace(/-/g, ' ')) || 'Games';
+  const title = params.category?.replace(/-/g, ' ') ?? 'Games';
 
   return (
     <div className="mx-auto max-w-[1500px] px-4 py-8">
@@ -60,9 +56,7 @@ export default function Theme3Games() {
         {games.map((game) => <GameTile key={game.id} game={game} />)}
       </div>
       {games.length === 0 && (
-        <p className="mt-8 text-center text-[#9a94a8]">
-          {q ? `No ${q} tables available right now.` : 'No games found. Start API and seed DB.'}
-        </p>
+        <p className="mt-8 text-center text-[#9a94a8]">No games found. Start API and seed DB.</p>
       )}
     </div>
   );

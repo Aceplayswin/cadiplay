@@ -16,6 +16,7 @@ from django.core.cache import cache
 from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 
+from core import file_log_store
 from core.models import (
     Game,
     GameCallbackLog,
@@ -26,6 +27,7 @@ from core.models import (
     PlatformSetting,
     Wallet,
 )
+from tenants.state import DEMO_DB_ALIAS, LIVE_DB_ALIAS, get_current_db
 
 # Platform setting key that mirrors the legacy tblservices.GAME_STATUS master
 # on/off switch for all game launches.
@@ -44,7 +46,12 @@ def _provider_credential_cache() -> dict:
     cached = cache.get(PROVIDER_CREDENTIAL_CACHE_KEY)
     if cached is not None:
         return cached
-    rows = GameProvider.objects.values_list('aes_secret_key', 'player_prefix')
+    # Live config, read from live even mid-demo-request: the demo copy of the
+    # providers has no keys, and a cache filled from it would stop real-money
+    # callbacks decrypting for everyone.
+    rows = GameProvider.objects.using(LIVE_DB_ALIAS).values_list(
+        'aes_secret_key', 'player_prefix'
+    )
     credentials = {
         'secrets': [secret for secret, _ in rows if secret],
         'prefixes': [prefix for _, prefix in rows if prefix],
@@ -83,7 +90,9 @@ def _category_flag_slugs(field: str, fallback: frozenset) -> frozenset:
     result here would silently misreport settlement, so we never treat "no rows"
     as "no sports categories".
     """
-    cached = cache.get(_CATEGORY_FLAG_CACHE_KEY)
+    # One cache entry per database: demo reads its own copy of the catalog.
+    key = f'{_CATEGORY_FLAG_CACHE_KEY}:{get_current_db() or LIVE_DB_ALIAS}'
+    cached = cache.get(key)
     if cached is None:
         try:
             rows = list(
@@ -95,13 +104,16 @@ def _category_flag_slugs(field: str, fallback: frozenset) -> frozenset:
             'is_sports': frozenset(s for s, sp, _ in rows if sp),
             'is_delayed_settlement': frozenset(s for s, _, dl in rows if dl),
         }
-        cache.set(_CATEGORY_FLAG_CACHE_KEY, cached, _CATEGORY_FLAG_CACHE_TTL)
+        cache.set(key, cached, _CATEGORY_FLAG_CACHE_TTL)
     return cached.get(field) or fallback
 
 
 def invalidate_category_cache() -> None:
     """Drop the cached category flags after an admin edits a category."""
-    cache.delete(_CATEGORY_FLAG_CACHE_KEY)
+    cache.delete_many([
+        f'{_CATEGORY_FLAG_CACHE_KEY}:{LIVE_DB_ALIAS}',
+        f'{_CATEGORY_FLAG_CACHE_KEY}:{DEMO_DB_ALIAS}',
+    ])
 
 
 def delayed_settlement_slugs() -> frozenset:
@@ -113,6 +125,47 @@ def sports_category_slugs() -> frozenset:
         'is_sports',
         frozenset({Game.Category.SPORTS, Game.Category.VIRTUAL_SPORTS}),
     )
+
+
+# Bet history's game types. Sports is every sports-flagged vertical; casino is
+# everything else.
+GAME_TYPES = ('casino', 'sports')
+
+
+def _sports_game(prefix: str = '') -> Q:
+    """``<prefix>game`` is in a sports vertical, by slug or by flag, so a
+    stale slug still files correctly after an admin retags the vertical."""
+    return (Q(**{f'{prefix}game__category__in': list(sports_category_slugs())})
+            | Q(**{f'{prefix}game__category_ref__is_sports': True}))
+
+
+def _sports_game_uids():
+    return Game.objects.filter(
+        Q(category__in=list(sports_category_slugs())) | Q(category_ref__is_sports=True)
+    ).values_list('game_uid', flat=True)
+
+
+def sports_session_q() -> Q:
+    """Sports game sessions. A session whose catalog game was deleted still
+    files by the game uid it launched."""
+    return _sports_game() | (Q(game__isnull=True) & Q(game_uid__in=_sports_game_uids()))
+
+
+def sports_round_q() -> Q:
+    """Sports rounds, by the round's game, else its session's, else the uid."""
+    return _sports_game() | (
+        Q(game__isnull=True)
+        & (_sports_game('session__') | Q(game_uid__in=_sports_game_uids()))
+    )
+
+
+def by_game_type(qs, game_type: str | None, sports_q: Q):
+    """Narrow ``qs`` to one of GAME_TYPES; None or '' keeps every row."""
+    if game_type == 'sports':
+        return qs.filter(sports_q)
+    if game_type == 'casino':
+        return qs.exclude(sports_q)
+    return qs
 
 
 class GameRepository:
@@ -255,20 +308,24 @@ class GameSessionRepository:
         return qs.filter(Q(rounds_count__gt=0) | Q(total_bet__gt=0))
 
     @staticmethod
-    def list_for_user(user_id: int, limit: int, offset: int) -> list[GameSession]:
+    def _for_user(user_id: int, game_type: str | None = None):
+        return by_game_type(
+            GameSessionRepository._played(GameSession.objects.filter(user_id=user_id)),
+            game_type, sports_session_q(),
+        )
+
+    @staticmethod
+    def list_for_user(user_id: int, limit: int, offset: int,
+                      game_type: str | None = None) -> list[GameSession]:
         return list(
-            GameSessionRepository._played(
-                GameSession.objects.filter(user_id=user_id)
-            )
+            GameSessionRepository._for_user(user_id, game_type)
             .select_related('game')
             .order_by('-updated_at')[offset : offset + limit]
         )
 
     @staticmethod
-    def count_for_user(user_id: int) -> int:
-        return GameSessionRepository._played(
-            GameSession.objects.filter(user_id=user_id)
-        ).count()
+    def count_for_user(user_id: int, game_type: str | None = None) -> int:
+        return GameSessionRepository._for_user(user_id, game_type).count()
 
     @staticmethod
     def get_for_user(user_id: int, session_uid: str) -> GameSession | None:
@@ -286,12 +343,13 @@ class GameSessionRepository:
         date_from=None,
         date_to=None,
         search: str | None = None,
+        game_type: str | None = None,
     ):
         """Filtered bet-history queryset. Both the page of rows and the summary
         totals are built from this, so the headline figures always describe
         exactly the rows the admin is looking at."""
         qs = GameSessionRepository._played(
-            GameSession.objects.select_related('game', 'user')
+            GameSession.objects.select_related('game', 'game__category_ref', 'user')
         )
         if user_id:
             qs = qs.filter(user_id=user_id)
@@ -314,11 +372,25 @@ class GameSessionRepository:
             qs = qs.filter(created_at__date__gte=date_from)
         if date_to:
             qs = qs.filter(created_at__date__lte=date_to)
+        if game_type:
+            gt = game_type.strip().lower()
+            if gt in GAME_TYPES:
+                qs = by_game_type(qs, gt, sports_session_q())
+            else:
+                qs = qs.filter(
+                    Q(game__category=game_type)
+                    | Q(game__category_ref__slug=game_type)
+                )
         return qs
 
     @staticmethod
     def page(qs, limit: int, offset: int) -> list[GameSession]:
         return list(qs.order_by('-updated_at')[offset : offset + limit])
+
+    @staticmethod
+    def lock(session_id: int) -> GameSession | None:
+        """SELECT ... FOR UPDATE one session; call inside a transaction."""
+        return GameSession.objects.select_for_update().filter(id=session_id).first()
 
     @staticmethod
     def payout_only_counts(session_ids: list[int]) -> dict[int, int]:
@@ -590,6 +662,59 @@ class GameRoundRepository:
         return round_row
 
     @staticmethod
+    def with_separate_payout(round_rows) -> set[int]:
+        """Ids of the stakes whose payout was recorded as its own legacy row.
+
+        Rounds settled before payouts were merged onto their stake are stored as
+        a stake row plus a "bet 0 / win N" row on the same ``game_round`` in the
+        same session; the admin drill-down pairs them into one wager. Re-settling
+        the stake row alone would ignore money already paid by its partner.
+        One query for the whole batch.
+        """
+        stakes = [r for r in round_rows if r.session_id and r.game_round and r.bet_amount > 0]
+        if not stakes:
+            return set()
+        paid = set(
+            GameRound.objects.filter(
+                session_id__in={r.session_id for r in stakes},
+                game_round__in={r.game_round for r in stakes},
+                bet_amount__lte=0,
+                win_amount__gt=0,
+            ).values_list('session_id', 'game_round')
+        )
+        return {r.id for r in stakes if (r.session_id, r.game_round) in paid}
+
+    @staticmethod
+    def has_separate_payout(round_row: GameRound) -> bool:
+        """:meth:`with_separate_payout` for one stake."""
+        return round_row.id in GameRoundRepository.with_separate_payout([round_row])
+
+    @staticmethod
+    def apply_manual_result(
+        round_row: GameRound,
+        win_amount,
+        settle_status: str,
+        balance_after=None,
+    ) -> GameRound:
+        """Record a result an admin set by hand on a locked round.
+
+        The serial columns are left alone: they are the provider's idempotency
+        keys, and freeing one would let a redelivered callback settle again.
+        ``balance_after`` is only moved when the change moved money.
+        """
+        fields = ['win_amount', 'settle_status', 'settled_at']
+        round_row.win_amount = win_amount
+        round_row.settle_status = settle_status
+        round_row.settled_at = (
+            timezone.now() if settle_status == GameRound.SettleStatus.SETTLED else None
+        )
+        if balance_after is not None:
+            round_row.balance_after = balance_after
+            fields.append('balance_after')
+        round_row.save(update_fields=fields)
+        return round_row
+
+    @staticmethod
     def mark_settled(round_ids: list[int]) -> int:
         if not round_ids:
             return 0
@@ -640,16 +765,18 @@ class GameRoundRepository:
         )
 
     @staticmethod
-    def user_pnl(user_id: int) -> dict:
-        agg = GameRound.objects.filter(user_id=user_id).aggregate(
+    def user_pnl(user_id: int, game_type: str | None = None) -> dict:
+        rounds = by_game_type(
+            GameRound.objects.filter(user_id=user_id), game_type, sports_round_q())
+        agg = rounds.aggregate(
             total_bet=Sum('bet_amount'),
             total_win=Sum('win_amount'),
             rounds=Count('id'),
         )
         bet = agg['total_bet'] or Decimal('0')
         win = agg['total_win'] or Decimal('0')
-        pending = GameRound.objects.filter(
-            user_id=user_id, settle_status=GameRound.SettleStatus.PENDING
+        pending = rounds.filter(
+            settle_status=GameRound.SettleStatus.PENDING
         ).aggregate(amount=Sum('bet_amount'), rounds=Count('id'))
         return {
             'total_bet': bet,
@@ -672,33 +799,38 @@ class CallbackLogRepository:
         decrypted_payload: dict | None,
         result: str,
         message: str | None = None,
-    ) -> GameCallbackLog:
-        return GameCallbackLog.objects.create(
-            serial_number=serial_number,
-            member_account=member_account,
-            game_uid=game_uid,
-            raw_payload=(raw_payload or '')[:65535] if raw_payload else None,
-            decrypted_payload=decrypted_payload,
-            result=result,
-            message=(message or '')[:255] if message else None,
-        )
+    ):
+        row = file_log_store.append(file_log_store.GAME_CALLBACK, {
+            'serial_number': serial_number,
+            'member_account': member_account,
+            'game_uid': game_uid,
+            'raw_payload': (raw_payload or '')[:65535] if raw_payload else None,
+            'decrypted_payload': decrypted_payload,
+            'result': result,
+            'message': (message or '')[:255] if message else None,
+        })
+        return file_log_store.as_namespace(row)
 
     @staticmethod
     def heartbeats(since=None):
         """Callbacks acked as balance-sync pings, oldest first (streamed)."""
-        qs = GameCallbackLog.objects.filter(result=GameCallbackLog.Result.HEARTBEAT)
-        if since is not None:
-            qs = qs.filter(created_at__gte=since)
-        return qs.order_by('id').iterator()
+        rows = file_log_store.records(
+            file_log_store.GAME_CALLBACK,
+            predicate=lambda row: (
+                row.get('result') == GameCallbackLog.Result.HEARTBEAT
+                and file_log_store.in_range(row, start=since)
+            ),
+        )
+        return (file_log_store.as_namespace(row) for row in rows)
 
     @staticmethod
     def latest_result(serial_number: str) -> str | None:
-        return (
-            GameCallbackLog.objects.filter(serial_number=serial_number)
-            .order_by('-id')
-            .values_list('result', flat=True)
-            .first()
+        rows = file_log_store.records(
+            file_log_store.GAME_CALLBACK,
+            predicate=lambda row: row.get('serial_number') == serial_number,
+            newest_first=True,
         )
+        return rows[0].get('result') if rows else None
 
     @staticmethod
     def first_payloads(serial_numbers) -> dict:
@@ -710,16 +842,17 @@ class CallbackLogRepository:
         serials = [s for s in serial_numbers if s]
         if not serials:
             return {}
-        rows = (
-            GameCallbackLog.objects.filter(
-                serial_number__in=serials, decrypted_payload__isnull=False
-            )
-            .order_by('id')
-            .values_list('serial_number', 'decrypted_payload')
+        wanted = set(serials)
+        rows = file_log_store.records(
+            file_log_store.GAME_CALLBACK,
+            predicate=lambda row: (
+                row.get('serial_number') in wanted
+                and row.get('decrypted_payload') is not None
+            ),
         )
         payloads: dict = {}
-        for serial, payload in rows:
-            payloads.setdefault(serial, payload)
+        for row in rows:
+            payloads.setdefault(row.get('serial_number'), row.get('decrypted_payload'))
         return payloads
 
 

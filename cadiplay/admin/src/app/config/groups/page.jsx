@@ -33,7 +33,7 @@ import {
 
 const MODULES = [
   'dashboard', 'users', 'bonus', 'games', 'transactions',
-  'mailing', 'reports', 'configurations', 'cashier', 'support', 'sports',
+  'reports', 'cashier', 'support', 'sports',
 ];
 const ACTIONS = ['view', 'create', 'edit', 'delete'];
 

@@ -32,6 +32,9 @@ import {
 const AffiliateContext = createContext(null);
 
 const PRESETS = [
+  { key: 'today', label: 'Today', days: 1 },
+  // `offset` shifts the window back: yesterday is a one-day range ending a day ago.
+  { key: 'yesterday', label: 'Yesterday', days: 1, offset: 1 },
   { key: '7d', label: 'Last 7 days', days: 7 },
   { key: '30d', label: 'Last 30 days', days: 30 },
   { key: '90d', label: 'Last 90 days', days: 90 },
@@ -47,12 +50,30 @@ function todayIso() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function presetRange(preset) {
+  const offset = preset.offset || 0;
+  return {
+    from: isoDaysAgo(preset.days + offset),
+    to: offset ? isoDaysAgo(offset + 1) : todayIso(),
+  };
+}
+
+const DEFAULT_FEATURES = {
+  live_estimate: false,
+  sub_affiliate_players: false,
+  tier_ladder: false,
+  refresh_seconds: 30,
+};
+
 export function AffiliateProvider({ children }) {
   const router = useRouter();
   const [me, setMe] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [unread, setUnread] = useState(0);
+  // Deal terms, balances, tier and programme feature switches. Fetched beside
+  // /me rather than folded into it, so /me keeps its original shape.
+  const [overview, setOverview] = useState(null);
   const [range, setRange] = useState({
     preset: '30d',
     from: isoDaysAgo(30),
@@ -90,6 +111,17 @@ export function AffiliateProvider({ children }) {
     }
   }, []);
 
+  const refreshOverview = useCallback(async () => {
+    try {
+      const res = await affiliateApi('/api/v1/affiliate/overview');
+      setOverview(res);
+      return res;
+    } catch {
+      // Older APIs have no /overview; every consumer falls back to defaults.
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     if (!getAffiliateToken()) {
       setLoading(false);
@@ -97,7 +129,23 @@ export function AffiliateProvider({ children }) {
     }
     refresh();
     refreshUnread();
-  }, [refresh, refreshUnread]);
+    refreshOverview();
+  }, [refresh, refreshUnread, refreshOverview]);
+
+  const features = overview?.features ?? DEFAULT_FEATURES;
+  const refreshSeconds = Math.max(Number(features.refresh_seconds) || 30, 10);
+
+  // Live alerts: the bell badge re-syncs on the programme's refresh interval,
+  // and only while the tab is visible.
+  useEffect(() => {
+    if (!getAffiliateToken()) return undefined;
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refreshUnread();
+      }
+    }, refreshSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [refreshUnread, refreshSeconds]);
 
   const logout = useCallback(() => {
     clearAffiliateToken();
@@ -107,7 +155,7 @@ export function AffiliateProvider({ children }) {
   const applyPreset = useCallback((key) => {
     const preset = PRESETS.find((p) => p.key === key);
     if (!preset) return;
-    setRange({ preset: key, from: isoDaysAgo(preset.days), to: todayIso() });
+    setRange({ preset: key, ...presetRange(preset) });
   }, []);
 
   const setCustomRange = useCallback((from, to) => {
@@ -123,6 +171,10 @@ export function AffiliateProvider({ children }) {
       logout,
       unread,
       refreshUnread,
+      overview,
+      refreshOverview,
+      features,
+      refreshSeconds,
       range,
       presets: PRESETS,
       applyPreset,
@@ -132,8 +184,8 @@ export function AffiliateProvider({ children }) {
       trackingUrlFor: (code) =>
         `${me?.tracking_base_url ?? ''}${code ?? me?.code ?? ''}`,
     }),
-    [me, loading, error, refresh, logout, unread, refreshUnread, range,
-     applyPreset, setCustomRange],
+    [me, loading, error, refresh, logout, unread, refreshUnread, overview,
+     refreshOverview, features, refreshSeconds, range, applyPreset, setCustomRange],
   );
 
   return (

@@ -9,16 +9,16 @@ import { useGuestOnly } from '@/hooks/useGuestOnly';
 import { useAuthModal } from '@/hooks/useAuthModal';
 
 export default function Theme2Login() {
-  const { isHydrated, token } = useGuestOnly();
+  useGuestOnly();
   const { open, mode } = useAuthModal();
 
   useEffect(() => {
-    if (isHydrated && !token) open('login');
-  }, [isHydrated, token, open]);
+    open('login');
+  }, [open]);
 
   return (
     <div className="mx-auto grid min-h-[50vh] max-w-md place-items-center px-4 py-16 text-center">
-      {mode == null && isHydrated && !token && (
+      {mode == null && (
         <div>
           <h1 className="font-display text-2xl font-black text-white">Sign in to continue</h1>
           <p className="mt-2 text-sm text-slate-400">The login window was closed.</p>

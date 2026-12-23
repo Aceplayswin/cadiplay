@@ -11,6 +11,9 @@ but keeping literals first makes the intent obvious to the next reader.
 
 from django.urls import path
 
+from core import affiliate_assignment_views as assignment
+from core import affiliate_plus_views as plus
+from core import affiliate_verification_views as verification
 from core import affiliate_views as views
 
 urlpatterns = [
@@ -27,11 +30,6 @@ urlpatterns = [
 
     # --- Public: click tracking ---
     path('affiliate/track/resolve', views.track_resolve),
-
-    # --- Signed partner API (X-Aff-*). Listed before the JWT routes below so the
-    # --- two families stay visually distinct; they share no decorator.
-    path('affiliate/webhook/postback', views.webhook_postback),
-    path('affiliate/data/<str:resource>', views.data_pull),
 
     # --- Portal: identity and dashboard ---
     path('affiliate/me', views.me),
@@ -69,21 +67,11 @@ urlpatterns = [
     path('affiliate/profile/2fa/enable', views.two_factor_enable),
     path('affiliate/profile/2fa/disable', views.two_factor_disable),
 
-    # --- Portal: partner API keys ---
-    path('affiliate/api-keys', views.api_keys),
-    path('affiliate/api-keys/<int:key_id>/rotate', views.api_key_rotate),
-    path('affiliate/api-keys/<int:key_id>/revoke', views.api_key_revoke),
-    path('affiliate/webhook-config', views.webhook_config),
-    path('affiliate/api-logs', views.api_logs),
-
-    # --- Portal: notifications and support ---
+    # --- Portal: notifications ---
     path('affiliate/notifications', views.notifications),
     path('affiliate/notifications/read-all', views.notifications_read_all),
     path('affiliate/notifications/clear', views.notifications_clear),
     path('affiliate/notifications/<int:notification_id>/read', views.notification_read),
-    path('affiliate/support/tickets', views.tickets),
-    path('affiliate/support/tickets/<int:ticket_id>', views.ticket_detail),
-    path('affiliate/support/tickets/<int:ticket_id>/messages', views.ticket_message),
 
     # --- Portal: onboarding ---
     path('affiliate/onboarding', views.onboarding),
@@ -118,12 +106,56 @@ urlpatterns = [
     path('admin/affiliates/commissions/run', views.admin_commissions_run),
     path('admin/affiliates/commissions/runs', views.admin_commission_runs),
 
+    # --- Portal extensions (core/affiliate_plus*.py). New paths only; nothing
+    # --- above changes. `referrals/overview` and `referrals/export` are words,
+    # --- so the `referrals/<int:referral_id>` route above can never match them.
+    path('affiliate/sponsor', plus.sponsor),
+    path('affiliate/program/extras', plus.programme_extras),
+    path('affiliate/overview', plus.overview),
+    path('affiliate/live', plus.live),
+    path('affiliate/dashboard/players', plus.dashboard_players),
+    # Transaction report: the affiliate's own players' deposits and withdrawals.
+    path('affiliate/transactions', plus.transactions),
+    path('affiliate/transactions/day', plus.transactions_day),
+    path('affiliate/transactions/export', plus.transactions_export),
+    path('affiliate/referrals/overview', plus.referrals_overview),
+    path('affiliate/referrals/export', plus.referrals_export),
+    path('affiliate/reports/insights', plus.reports_insights),
+    path('affiliate/reports/insights/export', plus.reports_insights_export),
+    path('affiliate/payouts/export', plus.payouts_export),
+    path('affiliate/profile/extra', plus.profile_extra),
+    # Commission statements: how each period's revenue share was worked out.
+    path('affiliate/statements', plus.statements),
+    path('affiliate/statements/<int:statement_id>', plus.statement_detail),
+
+    # --- Admin: portal extensions (literal paths, above <int:affiliate_id>) ---
+    path('admin/affiliates/ledger', plus.admin_ledger),
+    path('admin/affiliates/ledger/export', plus.admin_ledger_export),
+    path('admin/affiliates/ledger/bulk', plus.admin_ledger_bulk),
+    path('admin/affiliates/ledger/<int:entry_id>/reject', plus.admin_ledger_reject),
+    path('admin/affiliates/ledger/<int:entry_id>/edit', plus.admin_ledger_edit),
+    path('admin/affiliates/tiers/recalculate', plus.admin_tiers_recalculate),
+    path('admin/affiliates/payouts/export', plus.admin_payouts_export),
+
+    # --- Admin: assigning players to affiliates (literal paths) ---
+    path('admin/affiliates/player-assignments', assignment.history),
+    path('admin/affiliates/player-assignments/search', assignment.search),
+    path('admin/affiliates/player-assignments/players/<int:user_id>', assignment.player),
+
     # --- Admin: affiliate list and detail ---
     path('admin/affiliates', views.admin_affiliates),
     path('admin/affiliates/<int:affiliate_id>', views.admin_affiliate_detail),
+    path('admin/affiliates/<int:affiliate_id>/performance', views.admin_affiliate_performance),
     path('admin/affiliates/<int:affiliate_id>/status', views.admin_affiliate_status),
+    path('admin/affiliates/<int:affiliate_id>/password', views.admin_affiliate_password),
     path('admin/affiliates/<int:affiliate_id>/kyc/<int:doc_id>/review',
          views.admin_affiliate_kyc_review),
-    path('admin/affiliates/<int:affiliate_id>/api-keys/<int:key_id>/revoke',
-         views.admin_affiliate_key_revoke),
+    path('admin/affiliates/<int:affiliate_id>/controls', plus.admin_affiliate_controls),
+    path('admin/affiliates/<int:affiliate_id>/statements', plus.admin_affiliate_statements),
+    path('admin/affiliates/<int:affiliate_id>/statements/<int:statement_id>',
+         plus.admin_affiliate_statement_detail),
+    # Commission verification: recalculated from raw activity vs the ledger.
+    path('admin/affiliates/<int:affiliate_id>/verification', verification.verification),
+    path('admin/affiliates/<int:affiliate_id>/verification/export',
+         verification.verification_export),
 ]

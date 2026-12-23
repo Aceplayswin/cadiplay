@@ -65,6 +65,7 @@ is hardcoded. See `.env.example`. Settings are assembled in
 | `GAME_CURRENCY_CODE` / `GAME_DEFAULT_LANGUAGE` | Launch defaults |
 | `GAME_MIN_LAUNCH_BALANCE` | Min main-wallet balance to launch (default 100) |
 | `GAME_HTTP_TIMEOUT` | Outbound aggregator timeout (seconds) |
+| `GAME_DEMO_AGENCY_UID` / `GAME_DEMO_AES_SECRET_KEY` / `GAME_DEMO_PLAYER_PREFIX` / `GAME_DEMO_SERVER_URL` | Separate agency account for demo players (`settings.GAME_DEMO_PROVIDER`). Demo launches always use it, whichever game's provider, and never fall back to the real account. A callback decrypted with the demo key or carrying the demo prefix is rejected unless the player is a demo account |
 
 The aggregator posts callbacks to `${GAME_CALLBACK_BASE_URL}/api/v1/games/callback`.
 
@@ -83,8 +84,8 @@ databases):
   (`total_bet`, `total_win`, `profit_loss`, `rounds_count`, `status`).
 - **`game_rounds`**: one settled bet/win event. **`serial_number` is UNIQUE** —
   the database-level idempotency key.
-- **`game_callback_logs`**: raw + decrypted audit of every callback (replaces the
-  legacy `bet_logs.txt` file), with the processing result.
+- **`logs/game_callbacks.log`**: JSON-lines raw + decrypted audit of every
+  callback (replaces the legacy MySQL log table), with the processing result.
 
 Global on/off switch (legacy `GAME_STATUS`) is stored in `platform_settings` under
 key `game_status` and read/written via `GameSettingsRepository`.
@@ -165,7 +166,7 @@ Returns the aggregator-shaped encrypted ack `{ code, msg, payload }` where
    - Accumulate the session totals and set `profit`/`loss` status.
    - Write a `bet_settlement` `Transaction` (ledger) referencing the serial.
 7. **Audit**: every callback (settled/duplicate/heartbeat/error/rejected) is
-   recorded in `game_callback_logs`.
+   recorded in `logs/game_callbacks.log`.
 
 Idempotency is enforced at three levels: fast pre-check, unique DB constraint, and
 race-loss handling — so duplicate/retried deliveries never double-settle.

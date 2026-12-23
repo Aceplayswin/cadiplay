@@ -1,11 +1,13 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Search, Plus, Clock3, Wallet, CreditCard } from 'lucide-react';
+import { Search, Plus, Clock3, Wallet, CreditCard, Download, Eye } from 'lucide-react';
+import { affiliateDownload } from '../../../../services/affiliateApi';
+import { Modal } from '../../../../components/ui/Modal';
 import { useAffiliateData } from '../../../../hooks/useAffiliateData';
 import { DataState } from '../../../../components/ui/DataState';
 import { Pagination } from '../../../../components/ui/Pagination';
-import { fmtDateShort, usd, label } from '../../../../lib/format';
+import { fmtDateShort, inr, label } from '../../../../lib/format';
 import { toast } from '../../../../lib/toast';
 import RequestPayoutModal from './_components/RequestPayoutModal';
 import ManageMethodsModal from './_components/ManageMethodsModal';
@@ -32,6 +34,18 @@ export default function PayoutsPage() {
   const [page, setPage] = useState(0);
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [showManageMethods, setShowManageMethods] = useState(false);
+  const [viewMethod, setViewMethod] = useState(null);
+
+  const exportPayouts = async () => {
+    try {
+      await affiliateDownload(
+        `/api/v1/affiliate/payouts/export?status=${statusFilter}`,
+        `payouts-${new Date().toISOString().slice(0, 10)}.csv`,
+      );
+    } catch (err) {
+      toast.error(err.message || 'Export failed');
+    }
+  };
 
   const query = useMemo(() => {
     const params = new URLSearchParams({
@@ -90,6 +104,14 @@ export default function PayoutsPage() {
             Request commission withdrawals, manage payout accounts, and review payout status history.
           </p>
         </div>
+        <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={exportPayouts}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold text-sm hover:bg-slate-50 dark:hover:bg-slate-800 transition-all"
+        >
+          <Download className="w-4 h-4" /> Export CSV
+        </button>
         <button
           type="button"
           onClick={() => setShowRequestModal(true)}
@@ -102,6 +124,7 @@ export default function PayoutsPage() {
         >
           <Plus className="w-4 h-4" /> Request Payout
         </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -115,11 +138,11 @@ export default function PayoutsPage() {
                 Available balance
               </span>
               <p className="mt-3 text-3xl font-black font-display text-white">
-                {usd(balance?.available ?? 0)}
+                {inr(balance?.available ?? 0)}
               </p>
               {balance?.pending > 0 && (
                 <p className="mt-1 text-xs text-slate-400">
-                  {usd(balance.pending)} still pending approval
+                  {inr(balance.pending)} still pending approval
                 </p>
               )}
             </div>
@@ -128,7 +151,7 @@ export default function PayoutsPage() {
           <p className="text-xs text-slate-400">
             Minimum payout threshold:{' '}
             <span className="font-semibold text-slate-100">
-              {usd(balance?.minimum_threshold ?? 0)}
+              {inr(balance?.minimum_threshold ?? 0)}
             </span>.
           </p>
           <p className="text-xs text-slate-400 mt-2">
@@ -197,6 +220,13 @@ export default function PayoutsPage() {
                     )}
                   </div>
                   <p className="text-sm text-slate-600 dark:text-slate-300">{method.masked_details}</p>
+                  <button
+                    type="button"
+                    onClick={() => setViewMethod(method)}
+                    className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-brand-600 hover:underline"
+                  >
+                    <Eye className="h-3 w-3" /> Details
+                  </button>
                 </div>
               ))}
             </div>
@@ -275,7 +305,7 @@ export default function PayoutsPage() {
               {filteredHistory.map((entry) => (
                 <tr key={entry.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
                   <td className="p-4 font-mono font-bold text-slate-400 dark:text-slate-500">#{entry.id}</td>
-                  <td className="p-4 font-black font-display text-slate-900 dark:text-slate-100">{usd(entry.amount)}</td>
+                  <td className="p-4 font-black font-display text-slate-900 dark:text-slate-100">{inr(entry.amount)}</td>
                   <td className="p-4 text-slate-600 dark:text-slate-300 font-semibold">
                     {entry.method_label}
                     {entry.reference && (
@@ -332,6 +362,30 @@ export default function PayoutsPage() {
           onClose={() => setShowManageMethods(false)}
           onChanged={reload}
         />
+      )}
+
+      {viewMethod && (
+        <Modal title="Payout method details" icon={CreditCard} size="sm" onClose={() => setViewMethod(null)}>
+          {/* Account numbers are stored encrypted and only ever returned masked. */}
+          <dl className="space-y-3 text-sm">
+            {[
+              ['Type', label(viewMethod.method_type)],
+              ['Label', viewMethod.label || '—'],
+              ['Account', viewMethod.masked_details || '—'],
+              ['Default', viewMethod.is_primary ? 'Yes — used for new requests' : 'No'],
+              ['Verified', viewMethod.is_verified ? 'Yes' : 'Not yet'],
+              ['Added on', fmtDateShort(viewMethod.created_at)],
+            ].map(([k, v]) => (
+              <div key={k} className="flex justify-between gap-4 border-b border-slate-100 pb-2 dark:border-slate-800">
+                <dt className="text-slate-500">{k}</dt>
+                <dd className="text-right font-semibold text-slate-800 dark:text-slate-100">{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-4 text-[11px] text-slate-400">
+            Full account numbers are never shown. To change details, add a new method and remove this one.
+          </p>
+        </Modal>
       )}
     </div>
   );

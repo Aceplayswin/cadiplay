@@ -7,6 +7,9 @@
 //
 // A session the provider has not resolved yet reads "Pending", never a loss —
 // sportsbook stakes are only a result once the official outcome arrives.
+//
+// All / Casino / Sports tabs ask both endpoints for one side (?type=), so the
+// summary cards always describe the sessions listed under them.
 
 import { Fragment, useEffect, useState } from 'react';
 import Link from 'next/link';
@@ -16,12 +19,21 @@ import { api } from '@/services/api';
 import { useAuthStore } from '@/store/auth';
 import { formatDateTime } from '@/lib/datetime';
 import { T5Card } from '../components/ui';
-import { formatAmount as usdt } from '@/lib/money';
 
+const inr = (n) => `₹${Number(n ?? 0).toLocaleString('en-IN')}`;
+// The sportsbook's own bet id; casino rounds have none and show the round id.
+const betId = (rd) => rd.bet_id || rd.game_round || rd.serial_number;
+
+const GAME_TABS = [
+  { value: 'all', label: 'All', empty: 'No bets yet.' },
+  { value: 'casino', label: 'Casino', empty: 'No casino bets yet.' },
+  { value: 'sports', label: 'Sports', empty: 'No sports bets yet.' },
+];
 
 export default function Theme5BetHistory() {
   const router = useRouter();
   const token = useAuthStore((s) => s.token);
+  const [kind, setKind] = useState('all');
   const [records, setRecords] = useState([]);
   const [pnl, setPnl] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -36,9 +48,12 @@ export default function Theme5BetHistory() {
       return;
     }
     let active = true;
+    setLoading(true);
+    setExpanded(null);
+    const type = kind === 'all' ? '' : `type=${kind}`;
     Promise.all([
-      api('/api/v1/games/history?limit=50').catch(() => ({ records: [] })),
-      api('/api/v1/games/pnl').catch(() => null),
+      api(`/api/v1/games/history?limit=50${type ? `&${type}` : ''}`).catch(() => ({ records: [] })),
+      api(`/api/v1/games/pnl${type ? `?${type}` : ''}`).catch(() => null),
     ])
       .then(([hist, p]) => {
         if (!active) return;
@@ -49,7 +64,7 @@ export default function Theme5BetHistory() {
     return () => {
       active = false;
     };
-  }, [token, router]);
+  }, [token, router, kind]);
 
   const toggle = async (sessionUid) => {
     if (expanded === sessionUid) {
@@ -77,11 +92,33 @@ export default function Theme5BetHistory() {
 
   return (
     <div className="mx-auto max-w-[1100px] px-3 py-4 sm:py-6">
-      <div className="flex overflow-hidden rounded-lg bg-white shadow-sm">
-        <div className="theme5-tab py-2.5 pl-4">
+      <div className="flex items-stretch overflow-hidden rounded-lg bg-white shadow-sm">
+        <div className="theme5-tab flex items-center py-2.5 pl-4">
           <h1 className="whitespace-nowrap text-sm font-black uppercase tracking-wide text-white sm:text-base">
             Bet History
           </h1>
+        </div>
+        <div
+          role="tablist"
+          aria-label="Game type"
+          className="flex flex-1 items-center gap-1 overflow-x-auto px-3 sm:px-4"
+        >
+          {GAME_TABS.map((t) => (
+            <button
+              key={t.value}
+              type="button"
+              role="tab"
+              aria-selected={kind === t.value}
+              onClick={() => setKind(t.value)}
+              className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-black uppercase tracking-wide transition sm:text-sm ${
+                kind === t.value
+                  ? 'bg-[#eff4ff] text-[#1d4ed8]'
+                  : 'text-[#64748b] hover:bg-[#eff4ff] hover:text-[#1d4ed8]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
         </div>
       </div>
       <p className="mt-3 text-sm text-[var(--t5-muted)]">
@@ -127,7 +164,7 @@ export default function Theme5BetHistory() {
         </T5Card>
       ) : records.length === 0 ? (
         <T5Card className="px-4 py-12 text-center text-sm text-[var(--t5-muted)]">
-          No bets yet.{' '}
+          {GAME_TABS.find((t) => t.value === kind)?.empty}{' '}
           <Link href="/" className="font-bold text-[var(--t5-blue)] hover:underline">
             Explore games
           </Link>
@@ -174,10 +211,10 @@ export default function Theme5BetHistory() {
                           )}
                         </td>
                         <td className="px-5 py-3 text-right tabular-nums text-[var(--t5-ink)]">
-                          {usdt(r.total_bet)}
+                          {inr(r.total_bet)}
                         </td>
                         <td className="px-5 py-3 text-right tabular-nums text-[var(--t5-ink)]">
-                          {usdt(r.total_win)}
+                          {inr(r.total_win)}
                         </td>
                         <td className="px-5 py-3 text-right">
                           <ResultCell record={r} />
@@ -227,7 +264,7 @@ function ResultCell({ record }) {
       className={`font-black tabular-nums ${up ? 'text-[var(--t5-green)]' : 'text-[var(--t5-live)]'}`}
     >
       {up ? '+' : '−'}
-      {usdt(Math.abs(Number(record.profit_loss)))}
+      {inr(Math.abs(Number(record.profit_loss)))}
     </span>
   );
 }
@@ -252,7 +289,7 @@ function RoundDetails({ detail, onSelectRound }) {
       <table className="w-full min-w-[880px] text-xs">
         <thead>
           <tr className="text-left uppercase tracking-wide text-[var(--t5-muted)]">
-            <th className="py-2 pr-4 font-black">Round</th>
+            <th className="py-2 pr-4 font-black">Bet ID</th>
             <th className="py-2 pr-4 font-black">Game</th>
             <th className="py-2 pr-4 font-black">Category</th>
             <th className="py-2 pr-4 font-black">Placed</th>
@@ -271,7 +308,7 @@ function RoundDetails({ detail, onSelectRound }) {
               className="cursor-pointer border-t border-black/[0.06] transition hover:bg-black/[0.03]"
             >
               <td className="py-2 pr-4 font-mono text-[0.7rem] text-[var(--t5-muted)]">
-                {rd.game_round || rd.serial_number}
+                {betId(rd)}
               </td>
               <td className="py-2 pr-4">{rd.game_name || '—'}</td>
               <td className="py-2 pr-4 capitalize text-[var(--t5-muted)]">
@@ -281,10 +318,10 @@ function RoundDetails({ detail, onSelectRound }) {
               <td className="py-2 pr-4 text-[var(--t5-muted)]">
                 {rd.settled_at ? formatDateTime(rd.settled_at) : '—'}
               </td>
-              <td className="py-2 pr-4 text-right tabular-nums">{usdt(rd.bet_amount)}</td>
-              <td className="py-2 pr-4 text-right tabular-nums">{usdt(rd.win_amount)}</td>
+              <td className="py-2 pr-4 text-right tabular-nums">{inr(rd.bet_amount)}</td>
+              <td className="py-2 pr-4 text-right tabular-nums">{inr(rd.win_amount)}</td>
               <td className="py-2 pr-4 text-right tabular-nums text-[var(--t5-muted)]">
-                {rd.balance_after == null ? '—' : usdt(rd.balance_after)}
+                {rd.balance_after == null ? '—' : inr(rd.balance_after)}
               </td>
               <td className="py-2 text-right">
                 {rd.result === 'pending' ? (
@@ -296,7 +333,7 @@ function RoundDetails({ detail, onSelectRound }) {
                     }`}
                   >
                     {rd.profit_loss >= 0 ? '+' : '−'}
-                    {usdt(Math.abs(rd.profit_loss))}
+                    {inr(Math.abs(rd.profit_loss))}
                   </span>
                 )}
               </td>
@@ -327,15 +364,15 @@ function RoundDetailModal({ round, onClose }) {
   const up = Number(round.profit_loss) >= 0;
 
   const rows = [
-    ['Round', round.game_round || round.serial_number || '—'],
+    ['Bet ID', betId(round) || '—'],
     ['Game', round.game_name || '—'],
     ['Category', (round.category || '—').replace(/_/g, ' ')],
     ['Placed', formatDateTime(round.created_at)],
     ['Settled', round.settled_at ? formatDateTime(round.settled_at) : '—'],
-    ['Stake', usdt(round.bet_amount)],
-    ['Win', usdt(round.win_amount)],
-    ['Balance before', round.balance_before == null ? '—' : usdt(round.balance_before)],
-    ['Balance after', round.balance_after == null ? '—' : usdt(round.balance_after)],
+    ['Stake', inr(round.bet_amount)],
+    ['Win', inr(round.win_amount)],
+    ['Balance before', round.balance_before == null ? '—' : inr(round.balance_before)],
+    ['Balance after', round.balance_after == null ? '—' : inr(round.balance_after)],
     ['Status', isPending ? 'Pending' : (round.settle_status || round.result || '—')],
   ];
 
@@ -366,7 +403,7 @@ function RoundDetailModal({ round, onClose }) {
             Round details
           </p>
           <p className="mt-1.5 font-mono text-[0.7rem] font-bold text-white/70">
-            {round.game_round || round.serial_number}
+            {betId(round)}
           </p>
         </div>
 
@@ -398,7 +435,7 @@ function RoundDetailModal({ round, onClose }) {
                     }`}
                   >
                     {up ? '+' : '−'}
-                    {usdt(Math.abs(Number(round.profit_loss)))}
+                    {inr(Math.abs(Number(round.profit_loss)))}
                   </span>
                 )}
               </dd>
@@ -424,7 +461,7 @@ function Summary({ label, value, tone, hint }) {
       <p className="text-[0.6rem] font-black uppercase tracking-wide text-[var(--t5-muted)]">
         {label}
       </p>
-      <p className={`mt-1 font-display text-lg font-black tabular-nums ${color}`}>{usdt(value)}</p>
+      <p className={`mt-1 font-display text-lg font-black tabular-nums ${color}`}>{inr(value)}</p>
       {hint && <p className="mt-0.5 text-[0.65rem] text-[var(--t5-muted)]">{hint}</p>}
     </T5Card>
   );

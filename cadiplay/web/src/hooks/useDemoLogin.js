@@ -14,17 +14,18 @@ export const DEMO_ACCOUNT_ENABLED = false;
 /**
  * Activates a disposable demo session (virtual balance, playable like a real
  * account, flagged is_demo on the backend). Shared by the header CTA and login.
+ * `enabled` lets one theme offer demo play without flipping the global flag.
  */
-export function useDemoLogin({ swal = {}, redirectTo = '/' } = {}) {
+export function useDemoLogin({ swal = {}, redirectTo = '/', enabled = DEMO_ACCOUNT_ENABLED } = {}) {
   const router = useRouter();
   const setAuth = useAuthStore((s) => s.setAuth);
   const [demoLoading, setDemoLoading] = useState(false);
   const busyRef = useRef(false);
-  const optsRef = useRef({ swal, redirectTo });
-  optsRef.current = { swal, redirectTo };
+  const optsRef = useRef({ swal, redirectTo, enabled });
+  optsRef.current = { swal, redirectTo, enabled };
 
   const tryDemo = useCallback(async () => {
-    if (!DEMO_ACCOUNT_ENABLED || busyRef.current) return;
+    if (!optsRef.current.enabled || busyRef.current) return;
     busyRef.current = true;
     setDemoLoading(true);
     try {

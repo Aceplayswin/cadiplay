@@ -38,9 +38,7 @@ export function categoryFromSlug(slug) {
 }
 
 export function playPath(game) {
-  if (game?.slug) return `/play/${game.slug}`;
-  if (game?.game_uid) return `/play/${encodeURIComponent(game.game_uid)}`;
-  return '/';
+  return `/play/${game.slug}`;
 }
 
 export function filterByCategory(games, categories) {

@@ -7,8 +7,9 @@ This module is the *only* place that talks the aggregator's wire protocol:
 - Calling the aggregator launch endpoint over HTTP.
 - Decrypting inbound bet/win callbacks and building the encrypted ack.
 
-All credentials, keys, and URLs come from ``settings.GAME_PROVIDER`` (which is
-populated from environment variables) — nothing is hardcoded. Business logic
+All credentials, keys, and URLs come from ``settings.GAME_PROVIDER`` (and, for
+demo players, ``settings.GAME_DEMO_PROVIDER``), populated from environment
+variables — nothing is hardcoded. Business logic
 (wallet settlement, sessions, history) lives in ``core/game_services.py`` and
 consumes the structured dicts returned here. Keeping the protocol isolated makes
 the integration unit-testable without a live aggregator and swappable if the
@@ -28,7 +29,6 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from django.conf import settings
 
 from core import game_logging
-from core.money import store_currency
 
 
 class ProviderConfigError(RuntimeError):
@@ -51,6 +51,8 @@ class ProviderConfig:
     currency_code: str
     default_language: str
     http_timeout: int
+    # True for the demo agency account (see demo_overrides).
+    is_demo: bool = False
 
     @property
     def callback_url(self) -> str:
@@ -76,6 +78,29 @@ _OVERRIDE_FIELDS = (
     'currency_code',
 )
 
+# The values the demo agency account replaces. Unlike a provider's overrides
+# they are taken as given: a blank one is never filled in from the real account.
+_DEMO_FIELDS = ('agency_uid', 'aes_secret_key', 'player_prefix', 'server_url')
+
+
+def demo_overrides() -> dict:
+    """Overrides that put a launch on the demo agency account (demo players).
+
+    Shaped like a provider's overrides so it flows through every existing
+    ``overrides=`` parameter. The ``demo`` marker tells :func:`get_config` not
+    to fall back to the real account for blank values, and to ignore the
+    game's own provider settings: a demo player's round must never reach the
+    real agency, whichever game they open.
+    """
+    raw = getattr(settings, 'GAME_DEMO_PROVIDER', None) or {}
+    return {
+        'demo': True,
+        'agency_uid': raw.get('AGENCY_UID') or '',
+        'aes_secret_key': raw.get('AES_SECRET_KEY') or '',
+        'player_prefix': raw.get('PLAYER_PREFIX') or '',
+        'server_url': (raw.get('SERVER_URL') or '').rstrip('/'),
+    }
+
 
 def get_config(overrides: dict | None = None) -> ProviderConfig:
     """Build the provider config from settings, applying per-provider overrides.
@@ -100,6 +125,11 @@ def get_config(overrides: dict | None = None) -> ProviderConfig:
         'default_language': raw['DEFAULT_LANGUAGE'],
         'http_timeout': raw['HTTP_TIMEOUT'],
     }
+    if (overrides or {}).get('demo'):
+        for field in _DEMO_FIELDS:
+            values[field] = overrides.get(field) or ''
+        values['server_url'] = values['server_url'].rstrip('/')
+        return ProviderConfig(**values, is_demo=True)
     for field in _OVERRIDE_FIELDS:
         value = (overrides or {}).get(field)
         if value not in (None, ''):
@@ -108,19 +138,6 @@ def get_config(overrides: dict | None = None) -> ProviderConfig:
 
 
 DEFAULT_LAUNCH_PATH = '/game/v1'
-
-# Huidu platform codes inside the encrypted launch payload: 1 = web, 2 = H5.
-_PLATFORM_CODES = {
-    'web': '1',
-    'desktop': '1',
-    '1': '1',
-    'mobile': '2',
-    'h5': '2',
-    '2': '2',
-}
-
-# Sportsbook-only query string from the provider's launch sample.
-DEFAULT_SPORTS_EXTRAS = 'sport=basketball&betbyTheme=1'
 
 
 def normalize_launch_path(path: str | None) -> str:
@@ -173,22 +190,31 @@ def mock_launch_url(*, game_uid: str, overrides: dict | None = None) -> str:
 
 
 def _require_launch_config(cfg: ProviderConfig) -> None:
-    missing = [
-        name
-        for name, value in (
+    if cfg.is_demo:
+        # The prefix is required too: it keeps demo member accounts apart from
+        # real ones, which the callback guard (is_demo_callback) relies on.
+        label, env = 'Demo game account', 'GAME_DEMO_'
+        required = (
+            ('GAME_DEMO_AGENCY_UID', cfg.agency_uid),
+            ('GAME_DEMO_AES_SECRET_KEY', cfg.aes_secret_key),
+            ('GAME_DEMO_PLAYER_PREFIX', cfg.player_prefix),
+            ('GAME_DEMO_SERVER_URL', cfg.server_url),
+        )
+    else:
+        label, env = 'Game provider', 'GAME_'
+        required = (
             ('GAME_AGENCY_UID', cfg.agency_uid),
             ('GAME_AES_SECRET_KEY', cfg.aes_secret_key),
             ('GAME_SERVER_URL', cfg.server_url),
         )
-        if not value
-    ]
+    missing = [name for name, value in required if not value]
     if missing:
         raise ProviderConfigError(
-            f'Game provider not configured: missing {", ".join(missing)}'
+            f'{label} not configured: missing {", ".join(missing)}'
         )
     if _is_placeholder_server_url(cfg.server_url):
         raise ProviderConfigError(
-            'GAME_SERVER_URL is invalid (legacy placeholder "https://bet"). '
+            f'{env}SERVER_URL is invalid (legacy placeholder "https://bet"). '
             'Set the full aggregator URL from your game provider, or set '
             'GAME_MOCK_LAUNCH=1 for local development.'
         )
@@ -270,30 +296,60 @@ def decrypt_json(payload_b64: str, secret: str | None = None) -> dict:
 
 # --- Outbound: launch a game session ---
 
-def aggregator_platform(platform: str | None) -> str:
-    """Map our launch platform to the aggregator's code (``1`` web, ``2`` H5)."""
-    key = (platform or 'web').strip().lower()
-    return _PLATFORM_CODES.get(key, '1')
-
-
 def build_member_account(user_id: int | str, overrides: dict | None = None) -> str:
     """Namespace our internal user id into the aggregator member_account."""
     return f'{get_config(overrides).player_prefix}{user_id}'
+
+
+def _matched_prefix(member_account: str, candidates) -> str | None:
+    """The longest candidate prefix ``member_account`` starts with, if any."""
+    matched = [p for p in candidates if p and member_account.startswith(p)]
+    return max(matched, key=len) if matched else None
 
 
 def strip_member_account(member_account: str, extra_prefixes: tuple = ()) -> str:
     """Reverse of build_member_account: recover the internal user id string.
 
     A callback can arrive from any integrated provider, so every configured
-    prefix (the platform one plus each provider's own) is a candidate. The
-    longest matching prefix wins so ``LOTTO_`` is not mistaken for ``LO``.
+    prefix (the platform one, each provider's own, and the demo agency's) is a
+    candidate. The longest matching prefix wins so ``LOTTO_`` is not mistaken
+    for ``LO``.
     """
-    candidates = [get_config().player_prefix, *extra_prefixes]
-    matched = [p for p in candidates if p and member_account.startswith(p)]
-    if matched:
-        prefix = max(matched, key=len)
-        return member_account[len(prefix):]
-    return member_account
+    candidates = [
+        get_config().player_prefix,
+        *extra_prefixes,
+        demo_overrides()['player_prefix'],
+    ]
+    prefix = _matched_prefix(member_account, candidates)
+    return member_account[len(prefix):] if prefix else member_account
+
+
+def is_demo_callback(
+    member_account: str,
+    secret: str | None,
+    extra_secrets: tuple = (),
+    extra_prefixes: tuple = (),
+) -> bool:
+    """Whether a callback came through the demo agency account.
+
+    True when it was decrypted with the demo key, or its ``member_account``
+    resolves to the demo prefix. A key or prefix that a real account shares
+    proves nothing either way, so it is ignored. Otherwise every real player's
+    callback would be treated as demo and rejected.
+    """
+    demo = demo_overrides()
+    real = get_config()
+    real_secrets = {s for s in (real.aes_secret_key, *extra_secrets) if s}
+    real_prefixes = {p for p in (real.player_prefix, *extra_prefixes) if p}
+
+    demo_secret = demo['aes_secret_key']
+    if demo_secret and secret == demo_secret and demo_secret not in real_secrets:
+        return True
+
+    demo_prefix = demo['player_prefix']
+    if not demo_prefix or demo_prefix in real_prefixes:
+        return False
+    return _matched_prefix(member_account, (*real_prefixes, demo_prefix)) == demo_prefix
 
 
 def request_launch_url(
@@ -304,7 +360,6 @@ def request_launch_url(
     currency_code: str | None = None,
     language: str | None = None,
     platform: str = 'web',
-    extras: str | None = None,
     overrides: dict | None = None,
 ) -> str:
     """Call the aggregator launch endpoint and return the game_launch_url.
@@ -322,28 +377,18 @@ def request_launch_url(
     _require_launch_config(cfg)
 
     timestamp = int(time.time() * 1000)
-    # Inner timestamp is a string. The outer envelope timestamp stays a number,
-    # matching the provider's /game/v1 sample.
     payload = {
-        'timestamp': str(timestamp),
         'agency_uid': cfg.agency_uid,
+        'timestamp': timestamp,
         'member_account': build_member_account(user_id, overrides),
         'game_uid': game_uid,
         'credit_amount': str(credit_amount),
-        # Aggregator registers the player on first /game/v1 and freezes that
-        # currency (10011 if a later launch disagrees). Always USD - never INR
-        # from env, wallet, or a provider override.
-        'currency_code': store_currency(currency_code),
+        'currency_code': currency_code or cfg.currency_code,
         'language': language or cfg.default_language,
-        'platform': aggregator_platform(platform),
+        'home_url': cfg.home_url,
+        'platform': platform,
+        'callback_url': cfg.callback_url,
     }
-    if extras:
-        payload['extras'] = extras
-    payload['callback_url'] = cfg.callback_url
-    # Lobby return URL. Not in the provider's sample, but the in-game home
-    # button uses it and the aggregator accepts it alongside callback_url.
-    if cfg.home_url:
-        payload['home_url'] = cfg.home_url
     envelope = {
         'agency_uid': cfg.agency_uid,
         'timestamp': timestamp,
@@ -362,12 +407,10 @@ def request_launch_url(
         raise ProviderError(f'Aggregator unreachable at {launch_url}: {exc}') from exc
 
     # Logged before any check, so a 403 page or malformed reply is on record.
-    # finally flushes the joined JSON line even when a later step raises.
+    game_logging.raw_launch_response(
+        user_id, game_uid, launch_url, resp.status_code, resp.text,
+    )
     try:
-        game_logging.raw_launch_response(
-            user_id, game_uid, launch_url, resp.status_code, resp.text,
-        )
-
         if resp.status_code != 200:
             # Include the target URL (no secrets) so a 403/404 is diagnosable —
             # e.g. a wrong launch path or a source IP not whitelisted by the provider.
@@ -398,7 +441,7 @@ def request_launch_url(
             raise ProviderError('Aggregator did not return a game_launch_url')
         return url
     finally:
-        game_logging.flush_raw_json()
+        game_logging.finish_raw_record()
 
 
 # --- Inbound: decrypt a callback, build the encrypted ack ---
@@ -412,16 +455,18 @@ def parse_callback(envelope: dict, extra_secrets: tuple = ()) -> tuple[dict, str
 
     Which provider sent a callback is only knowable after decryption, so every
     configured key is tried: the platform-wide one first, then each separately
-    integrated provider's own key (``extra_secrets``). Raises
-    :class:`ProviderError` if no key yields a valid payload.
+    integrated provider's own key (``extra_secrets``), then the demo agency's.
+    Raises :class:`ProviderError` if no key yields a valid payload.
     """
     cfg = get_config()
     _require_crypto_config(cfg)
     if 'payload' in envelope and isinstance(envelope['payload'], str):
-        candidates = [cfg.aes_secret_key, *[s for s in extra_secrets if s]]
+        candidates = [
+            cfg.aes_secret_key, *extra_secrets, demo_overrides()['aes_secret_key'],
+        ]
         seen = set()
         for secret in candidates:
-            if secret in seen:
+            if not secret or secret in seen:
                 continue
             seen.add(secret)
             try:
@@ -445,6 +490,5 @@ def build_ack(
         'credit_amount': str(credit_amount),
         'timestamp': timestamp or time.strftime('%Y-%m-%d %H:%M:%S'),
     }
-    # Logged in the clear before encryption. The HTTP body only carries ciphertext.
-    game_logging.raw_callback_ack(body)
+    game_logging.raw_callback_ack(json.dumps(body, separators=(',', ':')))
     return {'code': 0, 'msg': '', 'payload': encrypt_json(body, secret)}

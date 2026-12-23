@@ -7,7 +7,8 @@
 // Provider names come from the shared catalog rather than a hardcoded logo list,
 // so the directory always matches what the product actually offers.
 
-import { useMemo } from 'react';
+// import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, Play } from 'lucide-react';
@@ -18,7 +19,66 @@ import { T5SectionBar } from '../components/ui';
 // Above the whole catalog, so every provider and every game is represented.
 const CATALOG_LIMIT = 2000;
 
-function ProviderCircle({ name, logoUrl, count }) {
+// function ProviderCircle({ name, logoUrl, count }) {
+//   return (
+//     <Link
+//       href={providerHref(name)}
+//       title={name}
+//       className="group flex flex-col items-center gap-1.5"
+//     >
+//       <span className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-full border border-black/[0.07] bg-white p-2 text-center shadow-sm transition group-hover:border-[#1d4ed8] group-hover:shadow-md">
+//         {logoUrl ? (
+//           // eslint-disable-next-line @next/next/no-img-element
+//           <img
+//             src={logoUrl}
+//             alt={name}
+//             loading="lazy"
+//             className="h-full w-full object-contain"
+//             // A dead logo URL must not leave an empty circle.
+//             onError={(e) => { e.currentTarget.style.display = 'none'; }}
+//           />
+//         ) : (
+//           <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
+//             {name}
+//           </span>
+//         )}
+//       </span>
+//       <span className="text-[0.6rem] font-bold text-[#94a3b8]">
+//         {count} {count === 1 ? 'game' : 'games'}
+//       </span>
+//     </Link>
+//   );
+// }
+
+/* added new code for logo reflection in home and provider page*/
+function ProviderLogo({ name }) {
+  const [failed, setFailed] = useState(false);
+
+  const logoPath = `/images/providers/${name
+    .toLowerCase()
+    .replace(/\s+/g, "-")}.png`;
+
+  if (failed) {
+    return (
+      <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
+        {name}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={logoPath}
+      alt={name}
+      loading="lazy"
+      className="h-full w-full object-contain"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+
+function ProviderCircle({ name, count }) {
   return (
     <Link
       href={providerHref(name)}
@@ -26,28 +86,16 @@ function ProviderCircle({ name, logoUrl, count }) {
       className="group flex flex-col items-center gap-1.5"
     >
       <span className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-full border border-black/[0.07] bg-white p-2 text-center shadow-sm transition group-hover:border-[#1d4ed8] group-hover:shadow-md">
-        {logoUrl ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={logoUrl}
-            alt={name}
-            loading="lazy"
-            className="h-full w-full object-contain"
-            // A dead logo URL must not leave an empty circle.
-            onError={(e) => { e.currentTarget.style.display = 'none'; }}
-          />
-        ) : (
-          <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
-            {name}
-          </span>
-        )}
+        <ProviderLogo name={name} />
       </span>
+
       <span className="text-[0.6rem] font-bold text-[#94a3b8]">
         {count} {count === 1 ? 'game' : 'games'}
       </span>
     </Link>
   );
 }
+
 
 function GameTile({ game }) {
   return (

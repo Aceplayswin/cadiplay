@@ -49,7 +49,6 @@ from core.models import (
     Bonus, BonusProvider, GameRound, Transaction, User, UserBonus, UserSetting,
     Wallet,
 )
-from core.money import BACKEND_CURRENCY
 from tenants.state import tenant_atomic
 
 ZERO = Decimal('0')
@@ -151,6 +150,42 @@ def _new_player_error(bonus: Bonus, user_id: int) -> str | None:
     return None
 
 
+def player_affiliate_id(user_id: int) -> int | None:
+    """The affiliate who referred this player, or None for a direct signup.
+
+    ``user_settings.affiliate_id`` is written in the same transaction as the
+    player's ``affiliate_referrals`` row (see affiliate_services.attribute_signup).
+    """
+    return (
+        UserSetting.objects.filter(user_id=user_id)
+        .values_list('affiliate_id', flat=True)
+        .first()
+    )
+
+
+def affiliate_rule_error(bonus: Bonus, affiliate_id: int | None) -> str | None:
+    """Apply the bonus's affiliate filter to a player referred by ``affiliate_id``.
+
+    ``exclude`` bars the listed affiliates (no list = everyone qualifies);
+    ``include`` admits only players those affiliates referred, so a direct
+    signup is refused too.
+    """
+    from core.backoffice_models import BonusExcludedAffiliate
+
+    listed = BonusExcludedAffiliate.objects.filter(bonus_id=bonus.id)
+    if bonus.affiliate_rule == Bonus.AffiliateRule.INCLUDE:
+        if affiliate_id is None or not listed.filter(affiliate_id=affiliate_id).exists():
+            return 'This bonus is only for players referred by selected partners.'
+        return None
+    if affiliate_id is not None and listed.filter(affiliate_id=affiliate_id).exists():
+        return 'This bonus is not available on your account.'
+    return None
+
+
+def _affiliate_error(bonus: Bonus, user_id: int) -> str | None:
+    return affiliate_rule_error(bonus, player_affiliate_id(user_id))
+
+
 def _scope_error(bonus: Bonus, user_id: int) -> str | None:
     """A 'targeted' bonus is issued to exactly one account."""
     if bonus.scope != Bonus.Scope.TARGETED:
@@ -250,8 +285,8 @@ def _requirement_error(bonus: Bonus, user_id: int) -> str | None:
     for req in claim_requirements(bonus, user_id):
         if not req['met']:
             return (
-                f"{req['label']} must reach USDT {req['required']:,.2f} to claim this "
-                f"bonus (you are at USDT {req['current']:,.2f})."
+                f"{req['label']} must reach ₹{req['required']:,.2f} to claim this "
+                f"bonus (you are at ₹{req['current']:,.2f})."
             )
     return None
 
@@ -269,6 +304,7 @@ def _eligibility_error(
         return 'This bonus is fully subscribed.'
     return (
         _scope_error(bonus, user_id)
+        or _affiliate_error(bonus, user_id)
         or _new_player_error(bonus, user_id)
         or _sequence_error(bonus, ordinal)
         # Last, so a player is told about a structural block (wrong account,
@@ -340,9 +376,7 @@ def _award_bonus(
 
     with tenant_atomic():
         # Materialise the wallet so the credit below never races a missing row.
-        Wallet.objects.get_or_create(
-            user_id=user_id, defaults={'currency': BACKEND_CURRENCY}
-        )
+        Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': 'INR'})
 
         user_bonus = UserBonus.objects.create(
             user_id=user_id,
@@ -771,7 +805,7 @@ def preview_coupon(user_id: int, code: str) -> dict:
     """Check a code without redeeming it — powers the web form's live validation.
 
     Returns the reward the player would get and whether they can take it, so the
-    UI can show "USDT 100 — ready to redeem" before they commit.
+    UI can show "₹100 — ready to redeem" before they commit.
     """
     bonus = find_coupon(code)
     if not bonus:

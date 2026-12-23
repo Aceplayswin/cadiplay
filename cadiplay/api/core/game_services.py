@@ -27,14 +27,15 @@ from django.db import IntegrityError
 from django.utils import timezone
 
 from core import bonus_services, game_logging
-from core.money import BACKEND_CURRENCY, store_currency
 from core.game_schemas import (
     LOST,
     VOID,
     CallbackPayload,
     LaunchRequest,
+    ManualResultRequest,
     SportsSelection,
     SportsSettlement,
+    provider_bet_id,
     provider_references,
 )
 from core.models import (
@@ -42,6 +43,7 @@ from core.models import (
     GameSession,
     Transaction,
     User,
+    UserSetting,
     Wallet,
 )
 from core.repositories import (
@@ -53,7 +55,7 @@ from core.repositories import (
     WalletRepository,
 )
 from services import game_provider
-from tenants.state import tenant_atomic
+from tenants.state import DEMO_DB_ALIAS, is_demo_db, tenant_atomic, use_db
 
 ZERO = Decimal('0')
 CENT = Decimal('0.01')
@@ -71,18 +73,27 @@ def _min_launch_balance() -> Decimal:
     return Decimal(str(settings.GAME_MIN_LAUNCH_BALANCE))
 
 
+def _is_demo_user(user_id: int) -> bool:
+    return UserSetting.objects.filter(user_id=user_id, is_demo=True).exists()
+
+
 def _new_session_uid() -> str:
     # Opaque, collision-resistant public reference (also used as order id base).
     return f'GS{uuid.uuid4().hex[:24]}'
 
 
-def _launch_extras(game) -> str | None:
-    """Sportsbook query string the aggregator expects on a sports launch."""
-    category = (getattr(game, 'category', None) or '').strip().lower()
-    game_type = (getattr(game, 'game_type', None) or '').strip().lower()
-    if category in ('sports', 'virtual_sports') or 'sport' in game_type:
-        return game_provider.DEFAULT_SPORTS_EXTRAS
-    return None
+def _launch_currency(game: Game, wallet: Wallet) -> str:
+    """Wire currency for provider game authentication.
+
+    TaDa fishing games currently reject INR while TaDa slots accept the normal
+    account currency. Restrict the override to Fish Game catalogue entries so
+    every other provider and TaDa product keeps its existing currency.
+    """
+    provider_slug = (getattr(getattr(game, 'provider', None), 'slug', '') or '')
+    game_type = (game.game_type or '').strip().lower()
+    if provider_slug in ('tada-gaming', 'tadagaming') and 'fish' in game_type:
+        return settings.TADA_FISHING_CURRENCY_CODE
+    return wallet.currency
 
 
 # --------------------------------------------------------------------------- #
@@ -125,22 +136,35 @@ def launch_game(user_id: int, body: dict) -> dict:
                 f'Minimum balance of {_min_launch_balance()} required to play',
             )
 
-        # Games from a separately-integrated vendor (its own agency account and
-        # keys — e.g. a standalone lottery provider) launch against that
-        # vendor's config; everything else rides the platform-wide account.
-        overrides = GameRepository.provider_overrides(game)
+        # Which agency account a launch uses follows the database the player
+        # lives in, never just a flag. Demo players (the demo database) always
+        # launch on the separate demo agency, so their virtual-balance play
+        # never reaches a real one — and that agency's callbacks are settled
+        # back in the demo database (see process_callback). A player in the
+        # live database never launches there: a demo account left on live from
+        # before the split is turned away instead. For everyone else, games
+        # from a separately-integrated vendor (its own agency account and keys
+        # — e.g. a standalone lottery provider) launch against that vendor's
+        # config; the rest ride the platform account.
+        if is_demo_db():
+            overrides = game_provider.demo_overrides()
+        elif _is_demo_user(user_id):
+            raise GameError(
+                'account_error',
+                'Demo play has moved to its own environment. Start a new demo session.',
+            )
+        else:
+            overrides = GameRepository.provider_overrides(game)
 
+        launch_currency = _launch_currency(game, wallet)
         try:
-            # First launch creates the aggregator player with this currency
-            # (locked thereafter). Always USD — ignore wallet/provider INR leftovers.
             launch_url = game_provider.request_launch_url(
                 user_id=user_id,
                 game_uid=req.game_uid,
                 credit_amount=f'{available:.2f}',
-                currency_code=BACKEND_CURRENCY,
+                currency_code=launch_currency,
                 language=req.language,
                 platform=req.platform,
-                extras=_launch_extras(game),
                 overrides=overrides,
             )
         except (game_provider.ProviderConfigError, game_provider.ProviderError) as exc:
@@ -164,7 +188,7 @@ def launch_game(user_id: int, body: dict) -> dict:
                 session.game_name = game_name
                 session.member_account = member_account
                 session.launch_url = launch_url
-                session.currency = store_currency(wallet.currency)
+                session.currency = launch_currency
                 session.save(update_fields=[
                     'game_name', 'member_account', 'launch_url', 'currency',
                     'updated_at',
@@ -178,7 +202,7 @@ def launch_game(user_id: int, body: dict) -> dict:
                     game_name=game_name,
                     member_account=member_account,
                     launch_url=launch_url,
-                    currency=store_currency(wallet.currency),
+                    currency=launch_currency,
                     status=GameSession.Status.WAIT,
                 )
             GameRepository.increment_play_count(game.id)
@@ -233,10 +257,10 @@ def process_callback(envelope: dict, raw_body: str | None = None) -> dict:
     # 1. Decrypt the envelope -> plain payload. Any integrated provider could
     #    be the sender, so every configured key is a candidate; the one that
     #    works also encrypts the ack we send back.
+    provider_secrets = tuple(GameRepository.provider_secrets())
+    provider_prefixes = tuple(GameRepository.provider_prefixes())
     try:
-        plain, secret = game_provider.parse_callback(
-            envelope, tuple(GameRepository.provider_secrets())
-        )
+        plain, secret = game_provider.parse_callback(envelope, provider_secrets)
     except game_provider.ProviderError as exc:
         CallbackLogRepository.record(
             serial_number=None, member_account=None, game_uid=None,
@@ -246,6 +270,44 @@ def process_callback(envelope: dict, raw_body: str | None = None) -> dict:
         game_logging.decrypt_error(str(exc))
         raise GameError('decrypt_error', str(exc)) from exc
 
+    # Which database settles this callback follows the agency account that
+    # sent it: the demo agency only ever plays demo players, and those live in
+    # the demo database. Decided before anything is read or written — the
+    # callback log, the duplicate check and the wallet all belong to that side.
+    demo_cb = game_provider.is_demo_callback(
+        str(plain.get('member_account') or ''), secret, provider_secrets, provider_prefixes,
+    ) if isinstance(plain, dict) else False
+    if not demo_cb:
+        return _settle_callback(
+            plain, secret, raw_body, provider_secrets, provider_prefixes, demo_cb=False,
+        )
+    from core import demo_environment
+
+    try:
+        demo_environment.ensure_ready()
+    except demo_environment.DemoUnavailable as exc:
+        # Failing makes the aggregator retry once the demo database is back.
+        game_logging.rejected(
+            plain.get('serial_number'), plain.get('member_account'),
+            plain.get('game_uid'), f'Demo environment unavailable: {exc}',
+        )
+        raise GameError('demo_unavailable', 'Demo environment unavailable') from exc
+    with use_db(DEMO_DB_ALIAS):
+        return _settle_callback(
+            plain, secret, raw_body, provider_secrets, provider_prefixes, demo_cb=True,
+        )
+
+
+def _settle_callback(
+    plain: dict,
+    secret: str | None,
+    raw_body: str | None,
+    provider_secrets: tuple,
+    provider_prefixes: tuple,
+    *,
+    demo_cb: bool,
+) -> dict:
+    """Steps 2-6 of :func:`process_callback`, on the sender's database."""
     # 2. Validate the payload shape.
     try:
         cb = CallbackPayload.parse(plain)
@@ -266,7 +328,7 @@ def process_callback(envelope: dict, raw_body: str | None = None) -> dict:
     game_logging.callback_received(cb.serial_number, cb.member_account, cb.game_uid)
 
     user_id_str = game_provider.strip_member_account(
-        cb.member_account, tuple(GameRepository.provider_prefixes())
+        cb.member_account, provider_prefixes
     )
     try:
         user_id = int(user_id_str)
@@ -280,6 +342,25 @@ def process_callback(envelope: dict, raw_body: str | None = None) -> dict:
             cb.serial_number, cb.member_account, cb.game_uid,
             'Unresolvable member_account',
         )
+        raise GameError('auth_error', 'Unknown member_account')
+
+    # A callback from the demo agency account may only ever move a demo
+    # player's wallet, and a live agency callback only a real player's.
+    # Checked before any branch below can touch a balance.
+    sent_by_demo = game_provider.is_demo_callback(
+        cb.member_account, secret, provider_secrets, provider_prefixes
+    )
+    if sent_by_demo != demo_cb or sent_by_demo != _is_demo_user(user_id):
+        reason = (
+            'Demo agency callback for a non-demo account' if sent_by_demo
+            else 'Live agency callback for a demo account'
+        )
+        CallbackLogRepository.record(
+            serial_number=cb.serial_number, member_account=cb.member_account,
+            game_uid=cb.game_uid, raw_payload=raw_body, decrypted_payload=plain,
+            result='rejected', message=reason,
+        )
+        game_logging.rejected(cb.serial_number, cb.member_account, cb.game_uid, reason)
         raise GameError('auth_error', 'Unknown member_account')
 
     # 3. A sportsbook's final result for a bet slip. It is recognised from
@@ -489,6 +570,159 @@ def settle_stale_pending_rounds(max_age_hours: int | None = None) -> dict:
     }
 
 
+class RoundChanged(Exception):
+    """The round's result changed after the admin opened it for editing."""
+
+
+def _result_label(settle_status: str, stake: Decimal, win: Decimal) -> str:
+    """A round's result as the bet-history Result column reads it."""
+    if settle_status == GameRound.SettleStatus.PENDING:
+        return 'Pending'
+    net = win - stake
+    return f'Won +{net:.2f}' if net >= ZERO else f'Lost -{-net:.2f}'
+
+
+def set_round_result(
+    round_id: int, request: ManualResultRequest, admin: str | None = None,
+) -> dict:
+    """Settle, re-settle or reopen one round by hand — the admin's override.
+
+    The admin states the round's result the way bet history shows it: Pending,
+    Won with its profit, or Lost with its loss (at most the stake). That fixes
+    what the round pays back: nothing while pending, stake + profit for a win,
+    stake - loss for a loss. The wallet moves by the difference from what the
+    round has already paid, so the stake taken when the bet was placed is never
+    taken twice, and every edit — Pending -> Won, Won -> Lost, a corrected
+    amount, back to Pending — lands exactly once. The movement goes to the real
+    balance (where payouts land) and is booked as a bet_settlement on the
+    round's reference, so it sits with the bet in the ledger rather than being
+    counted as a deposit or withdrawal the way an adjustment is.
+
+    Runs under the wallet lock the callbacks take, so it cannot interleave with
+    a provider settling the same player. A provider that later sends its own
+    result for this bet is still applied: settling by hand is for results the
+    provider will not report.
+    """
+    user_id = (
+        GameRound.objects.filter(id=round_id).values_list('user_id', flat=True).first()
+    )
+    if user_id is None:
+        raise GameRound.DoesNotExist('Round not found')
+
+    with tenant_atomic():
+        # Wallet first, then the round: the same order settlement locks in.
+        wallet = WalletRepository.lock(user_id)
+        round_row = GameRoundRepository.lock_by_ids([round_id]).get(round_id)
+        if round_row is None:
+            raise GameRound.DoesNotExist('Round not found')
+
+        stake = round_row.bet_amount
+        if stake <= ZERO:
+            raise ValueError('This round has no stake to settle')
+        if GameRoundRepository.has_separate_payout(round_row):
+            raise ValueError(
+                'This bet was paid on a separate legacy round, so its result '
+                'cannot be edited here. Use a wallet adjustment instead.'
+            )
+        if (
+            request.expected_status is not None
+            and request.expected_status != round_row.settle_status
+        ) or (
+            request.expected_win is not None
+            and request.expected_win != round_row.win_amount
+        ):
+            raise RoundChanged(
+                'This round was updated since you opened it. Reload the rounds '
+                'and try again.'
+            )
+
+        if request.result == 'pending':
+            # settle_stale_pending_rounds would close it again as a loss on
+            # its next run, quietly undoing the admin's choice.
+            hours = int(settings.GAME_PENDING_STAKE_MAX_HOURS)
+            if round_row.created_at < timezone.now() - timedelta(hours=hours):
+                raise ValueError(
+                    f'Bets older than {hours} hours are closed automatically, '
+                    'so this one cannot go back to Pending.'
+                )
+            new_status, new_win = GameRound.SettleStatus.PENDING, ZERO
+        elif request.result == 'won':
+            new_status, new_win = GameRound.SettleStatus.SETTLED, stake + request.amount
+        else:
+            if request.amount <= ZERO:
+                raise ValueError('Enter how much was lost')
+            if request.amount > stake:
+                raise ValueError(f'A loss cannot be more than the {stake:.2f} stake')
+            new_status, new_win = GameRound.SettleStatus.SETTLED, stake - request.amount
+
+        old_status, old_win = round_row.settle_status, round_row.win_amount
+        if new_status == old_status and new_win == old_win:
+            raise ValueError('The round already has this result')
+
+        change = new_win - old_win
+        if change != ZERO:
+            wallet.main_balance += change
+            wallet.save(update_fields=['main_balance', 'updated_at'])
+        balance = WalletRepository.playable(wallet)
+
+        before = _result_label(old_status, stake, old_win)
+        after = _result_label(new_status, stake, new_win)
+        GameRoundRepository.apply_manual_result(
+            round_row, new_win, new_status,
+            # Like a provider payout, a change that moved money ends where it
+            # left the wallet; one that did not keeps the recorded balance.
+            balance_after=balance if change != ZERO else None,
+        )
+
+        session = (
+            GameSessionRepository.lock(round_row.session_id)
+            if round_row.session_id else None
+        )
+        if session:
+            session.total_win += change
+            session.profit_loss = session.total_win - session.total_bet
+            if old_status == GameRound.SettleStatus.PENDING and new_status != old_status:
+                session.pending_rounds = max(0, session.pending_rounds - 1)
+            elif new_status == GameRound.SettleStatus.PENDING and new_status != old_status:
+                session.pending_rounds += 1
+            if change != ZERO:
+                session.last_balance = balance
+            session.status = _session_status(session)
+            session.save(update_fields=[
+                'total_win', 'profit_loss', 'pending_rounds', 'last_balance',
+                'status', 'updated_at',
+            ])
+
+        # Same shape as a callback's ledger row: amount is the size of the
+        # movement, direction is the Win/Loss prefix the ledger reads it from.
+        if change != ZERO:
+            notes = f'{"Win" if change > ZERO else "Loss"} · Manual settlement: {before} → {after}'
+            if admin:
+                notes += f' · by {admin}'
+            if request.notes:
+                notes += f' · {request.notes}'
+            Transaction.objects.create(
+                user_id=user_id,
+                type=Transaction.TxType.BET_SETTLEMENT,
+                amount=abs(change),
+                currency=round_row.currency or wallet.currency,
+                status=Transaction.Status.COMPLETED,
+                reference_number=round_row.serial_number,
+                notes=notes,
+            )
+
+    game_logging.manual_settlement(
+        user_id, round_row.id, round_row.serial_number, admin, before, after,
+        change, balance,
+    )
+    return {
+        'round': serialize_round(round_row),
+        'session_uid': session.session_uid if session else None,
+        'wallet_change': float(change),
+        'balance': float(balance),
+    }
+
+
 def replay_sports_settlements(since=None, dry_run: bool = False) -> dict:
     """Settle sportsbook bet-slip results that were acked as heartbeats.
 
@@ -616,7 +850,7 @@ def _settle(user_id: int, cb: CallbackPayload) -> SettlementResult:
                     win_amount=cb.win_amount,
                     balance_before=balance_before,
                     balance_after=balance_before + net,
-                    currency=store_currency(cb.currency_code or wallet.currency),
+                    currency=cb.currency_code or wallet.currency,
                     provider_timestamp=cb.timestamp,
                 )
             except IntegrityError as exc:
@@ -704,7 +938,7 @@ def _settle(user_id: int, cb: CallbackPayload) -> SettlementResult:
                 user_id=user_id,
                 type=Transaction.TxType.BET_SETTLEMENT,
                 amount=abs(net),
-                currency=store_currency(cb.currency_code or wallet.currency),
+                currency=cb.currency_code or wallet.currency,
                 status=Transaction.Status.COMPLETED,
                 reference_number=cb.serial_number,
                 notes='Win' if net > 0 else 'Loss',
@@ -1022,7 +1256,7 @@ def _settle_sports_slip(
                 user_id=user_id,
                 type=Transaction.TxType.BET_SETTLEMENT,
                 amount=payout,
-                currency=store_currency(cb.currency_code or wallet.currency),
+                currency=cb.currency_code or wallet.currency,
                 status=Transaction.Status.COMPLETED,
                 reference_number=cb.serial_number,
                 notes='Win',
@@ -1115,11 +1349,21 @@ def serialize_session(s: GameSession, first_balance=None) -> dict:
     row here.
     """
     pending = s.pending_rounds > 0 or s.rounds_count == 0
+    from core.repositories import sports_category_slugs
+    sports_slugs = sports_category_slugs()
+    is_sports = bool(
+        s.game and (
+            s.game.category in sports_slugs
+            or (s.game.category_ref_id and getattr(s.game.category_ref, 'is_sports', False))
+        )
+    )
     return {
         'session_uid': s.session_uid,
         'game_name': s.game_name,
         'game_uid': s.game_uid,
         'category': s.game.category if s.game else None,
+        'is_sports': is_sports,
+        'game_type': 'sports' if is_sports else 'casino',
         'total_bet': float(s.total_bet),
         'total_win': float(s.total_win),
         'profit_loss': float(s.profit_loss),
@@ -1160,8 +1404,24 @@ def displayed_game(r: GameRound) -> tuple[str | None, str | None, str | None]:
     )
 
 
-def serialize_round(r: GameRound) -> dict:
-    """One round inside a session — the drill-down detail behind a history row."""
+def stake_bet_ids(stake_serials) -> dict:
+    """Map each stake serial to the sportsbook bet id its stake callback names.
+
+    Pass ``r.stake_serial or r.serial_number`` for each round. Casino rounds
+    have no bet id and are left out, so callers fall back to the round id.
+    One indexed query for the whole batch.
+    """
+    payloads = CallbackLogRepository.first_payloads(stake_serials)
+    ids = {serial: provider_bet_id(payload) for serial, payload in payloads.items()}
+    return {serial: bet_id for serial, bet_id in ids.items() if bet_id}
+
+
+def serialize_round(r: GameRound, bet_id: str | None = None) -> dict:
+    """One round inside a session — the drill-down detail behind a history row.
+
+    ``bet_id`` is the sportsbook's id for the bet (see :func:`stake_bet_ids`),
+    shown in place of the round id when there is one.
+    """
     net = r.win_amount - r.bet_amount
     is_pending = r.settle_status == GameRound.SettleStatus.PENDING
     game_name, category, provider = displayed_game(r)
@@ -1169,6 +1429,7 @@ def serialize_round(r: GameRound) -> dict:
         'id': r.id,
         'serial_number': r.serial_number,
         'game_round': r.game_round,
+        'bet_id': bet_id,
         'game_name': game_name,
         'game_uid': r.game_uid,
         # Bet history has to name the category a wager was placed in, not just
@@ -1188,14 +1449,16 @@ def serialize_round(r: GameRound) -> dict:
     }
 
 
-def get_play_history(user_id: int, limit: int = 40, offset: int = 0) -> dict:
+def get_play_history(user_id: int, limit: int = 40, offset: int = 0,
+                     game_type: str | None = None) -> dict:
     """Paginated session history for a user (My Games / play records).
 
     Launch-only sessions (entered a game, never staked) are excluded — they are
-    not bets and must not appear as zero-amount history rows.
+    not bets and must not appear as zero-amount history rows. ``game_type``
+    ('casino' or 'sports') keeps one side only.
     """
-    sessions = GameSessionRepository.list_for_user(user_id, limit, offset)
-    total = GameSessionRepository.count_for_user(user_id)
+    sessions = GameSessionRepository.list_for_user(user_id, limit, offset, game_type)
+    total = GameSessionRepository.count_for_user(user_id, game_type)
     records = [serialize_session(s) for s in sessions]
     if offset == 0 and not records:
         status_code = 'no-records-found'
@@ -1218,16 +1481,21 @@ def get_session_rounds(user_id: int, session_uid: str) -> dict:
     if not session:
         raise GameError('game_not_found', 'Session not found')
     rounds = GameRoundRepository.list_for_session(session.id)
+    bet_ids = stake_bet_ids([r.stake_serial or r.serial_number for r in rounds])
     return {
         'status_code': 'success' if rounds else 'no-records-found',
         'session': serialize_session(session),
-        'rounds': [serialize_round(r) for r in rounds],
+        'rounds': [
+            serialize_round(r, bet_ids.get(r.stake_serial or r.serial_number))
+            for r in rounds
+        ],
     }
 
 
-def get_user_pnl(user_id: int) -> dict:
-    """Aggregate betting profit/loss for a user."""
-    pnl = GameRoundRepository.user_pnl(user_id)
+def get_user_pnl(user_id: int, game_type: str | None = None) -> dict:
+    """Aggregate betting profit/loss for a user, optionally for one game type
+    ('casino' or 'sports')."""
+    pnl = GameRoundRepository.user_pnl(user_id, game_type)
     return {
         'total_bet': float(pnl['total_bet']),
         'total_win': float(pnl['total_win']),

@@ -23,7 +23,6 @@ import {
 import { api } from '@/services/api';
 import { useAuthStore } from '@/store/auth';
 import { formatDateTime as fmtDateTime } from '@/lib/datetime';
-import { displayCurrency } from '@/lib/money';
 import { T5Card, T5FormPage, t5BtnOutline } from '../components/ui';
 
 // ── formatting ──────────────────────────────────────────────────────────────
@@ -31,7 +30,7 @@ import { T5Card, T5FormPage, t5BtnOutline } from '../components/ui';
 // so each helper falls back to a dash rather than printing "null"/"Invalid Date".
 const DASH = '—';
 
-// "12 Mar 2024" — day-first, matching the USDT / en-IN formatting used elsewhere.
+// "12 Mar 2024" — day-first, matching the ₹/en-IN formatting used elsewhere.
 // "12 Mar 2024, 10:00:45 pm" — the full stamp, seconds included, from the
 // shared formatter. Both member-since and last-login are real moments, so
 // neither hides its time of day.
@@ -191,7 +190,7 @@ export default function Theme5Profile() {
 
       <T5Card className="mt-4 p-5 sm:p-6">
         <GroupHead icon={WalletIcon}>Preferences</GroupHead>
-        <Row label="Currency" value={displayCurrency(user?.currency)} />
+        <Row label="Currency" value={user?.currency} />
         <Row label="Language" value={user?.website_language?.toUpperCase()} />
       </T5Card>
 

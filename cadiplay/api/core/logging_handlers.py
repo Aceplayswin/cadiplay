@@ -26,7 +26,14 @@ from logging.handlers import RotatingFileHandler
 class WatchedRotatingFileHandler(RotatingFileHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._harden_permissions()
         self._identity = self._stat_identity()
+
+    def _harden_permissions(self):
+        try:
+            os.chmod(self.baseFilename, 0o600)
+        except OSError:
+            pass
 
     def _stat_identity(self):
         try:
@@ -40,4 +47,5 @@ class WatchedRotatingFileHandler(RotatingFileHandler):
             self.stream.close()
             self.stream = None
         super().emit(record)
+        self._harden_permissions()
         self._identity = self._stat_identity()

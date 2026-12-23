@@ -18,7 +18,7 @@ import { PublicFooter, PublicHeader } from './_components/PublicShell';
 import { fetchProgram } from '../services/agentApi';
 import { getAgentToken } from '../services/agentApi';
 import { label, pct } from '../lib/format';
-import { useBranding } from '@/hooks/useBranding';
+import { useBranding } from '../hooks/useBranding';
 
 const FEATURES = [
   {
@@ -130,7 +130,7 @@ export default function LandingPage() {
             </h1>
 
             <p className="mx-auto mt-5 max-w-2xl text-base text-ink-muted sm:text-lg">
-              The {productName || 'Cadiplay'} agent panel gives you a live view of every bet under
+              The {productName || 'agent'} panel gives you a live view of every bet under
               you, a downline you control, and the reports to settle it — sports
               and casino, in one place.
             </p>

@@ -1,14 +1,11 @@
 'use client';
 
 // Theme5 left rail — the SPORTS and CASINO GAMES link panels from the reference.
-// Each row lands on a real game route. The LIVE pills on the casino rows are
-// presentational markers on the tables that normally carry a live feed (the
-// shared layer exposes no per-game live state), mirroring how theme4 renders
-// its LIVE nav badges.
+// Each row lands on a real game route.
 
 import Link from 'next/link';
 import { NAV_GAME_LINKS } from '@/lib/gameRoutes';
-import { T5PanelHead, T5LiveBadge } from '../components/ui';
+import { T5PanelHead } from '../components/ui';
 
 // Each row deep-links to its own table/provider via ?q=, the same shortcut the
 // header rail uses (the games listing passes the term to the catalog search,
@@ -19,14 +16,14 @@ const SPORTS = [
 ];
 
 const CASINO = [
-  { label: 'Live Roulette', q: 'roulette', live: true },
+  { label: 'Live Roulette', q: 'roulette' },
   { label: 'Blackjack', q: 'blackjack' },
-  { label: 'Baccarat', q: 'baccarat', live: true },
+  { label: 'Baccarat', q: 'baccarat' },
   { label: 'Teen Patti', q: 'teenpatti' },
   { label: 'Andar Bahar', q: 'andar+bahar' },
   { label: 'Rummy', q: 'rummy' },
-  { label: 'Crazy Time', q: 'crazy+time', live: true },
-  { label: 'MONOPOLY Live', q: 'monopoly', live: true },
+  { label: 'Crazy Time', q: 'crazy+time' },
+  { label: 'MONOPOLY Live', q: 'monopoly' },
 ];
 
 function LinkPanel({ icon, title, items, href }) {
@@ -44,7 +41,6 @@ function LinkPanel({ icon, title, items, href }) {
               <span className="min-w-0 flex-1 truncate text-sm font-bold text-[#0f1b33] transition group-hover:text-[#1d4ed8]">
                 {item.label}
               </span>
-              {item.live && <T5LiveBadge />}
             </Link>
           </li>
         ))}

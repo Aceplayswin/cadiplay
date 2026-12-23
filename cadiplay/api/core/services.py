@@ -1,4 +1,5 @@
 import logging
+import math
 import random
 import re
 import secrets
@@ -11,20 +12,21 @@ import bcrypt
 from django.conf import settings
 from django.core.cache import cache
 from django.core.files.storage import default_storage
-from django.db import IntegrityError
+from django.db import IntegrityError, ProgrammingError
 from django.db.models import BigIntegerField, Count, F, Q, Sum
 from django.db.models.functions import Abs, Cast, Substr
 from django.utils import timezone
 
 from core import bonus_services
-from core.money import BACKEND_CURRENCY, present_currency, store_currency
 from core.data_export import IST
 from core.auth_jwt import sign_token
+from core.login_protection import verify_password
 from core.models import (
     Banner,
     Bet,
     Faq,
     Game,
+    GameRound,
     GameSession,
     PlatformSetting,
     PromotionPoster,
@@ -35,7 +37,14 @@ from core.models import (
     Wallet,
     WithdrawalStage,
 )
-from tenants.state import get_current_tenant_id, tenant_atomic
+from tenants.state import (
+    DEMO_DB_ALIAS,
+    LIVE_DB_ALIAS,
+    get_current_tenant_id,
+    is_demo_db,
+    tenant_atomic,
+    use_db,
+)
 
 
 def _hash_password(password: str) -> str:
@@ -52,12 +61,19 @@ def _check_password(password: str, password_hash: str) -> bool:
 
 
 def _player_users():
-    return User.objects.filter(role=User.Role.USER, usersetting__is_demo=False)
+    from core.demo_environment import player_scope
+
+    return User.objects.filter(role=User.Role.USER, **player_scope())
 
 
 def _create_user_settings(user: User, **kwargs) -> UserSetting:
     if user.role != User.Role.USER:
         raise ValueError('User settings are only for player accounts')
+    # Every player in the demo database is a demo player, however the account
+    # was made (guest session or the console's Demo section). Game launches
+    # key off it to use the demo agency account.
+    if is_demo_db():
+        kwargs['is_demo'] = True
     return UserSetting.objects.create(user=user, **kwargs)
 
 
@@ -95,7 +111,7 @@ def _serialize_preferences(user: User, prefs: UserSetting | None) -> dict:
         'last_login_at': user.last_login_at.isoformat() if user.last_login_at else None,
         'website_language': prefs.website_language if prefs else 'en',
         'communication_language': prefs.communication_language if prefs else 'en',
-        'currency': present_currency(prefs.currency if prefs else None),
+        'currency': prefs.currency if prefs else 'INR',
         'notifications_enabled': prefs.notifications_enabled if prefs else True,
         'marketing_opt_in': prefs.marketing_opt_in if prefs else False,
     }
@@ -123,8 +139,6 @@ def update_user_preferences(user_id: int, changes: dict) -> dict:
             value = str(value).strip()
             if not value:
                 continue
-            if field == 'currency':
-                value = store_currency(value)
         setattr(prefs, field, value)
     if applied:
         prefs.save(update_fields=list(applied.keys()) + ['updated_at'])
@@ -255,9 +269,10 @@ def register_user(
             referred_by=referred_by,
             referral_code=bonus_services._generate_referral_code(),
         )
-        # Fire the money-based welcome + referral bonuses (each is a no-op if the
-        # admin hasn't configured/activated one).
-        joining = bonus_services.award_joining_bonus(user.id)
+        # Fire the money-based referral bonus (a no-op if the admin hasn't
+        # configured/activated one). The joining bonus waits for affiliate
+        # attribution below, so a bonus limited to (or barring) certain
+        # affiliates sees which affiliate this player came from.
         if referred_by:
             bonus_services.award_referral_bonus(user.id, event='register')
     # Affiliate attribution runs AFTER the transaction commits, in its own
@@ -280,6 +295,16 @@ def register_user(
                 'attribute_signup failed for user %s', user.id
             )
 
+    # The account is committed by now, so a bonus failure must not surface as
+    # a failed registration — the player is logged and can be granted by hand.
+    joining = None
+    try:
+        joining = bonus_services.award_joining_bonus(user.id)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            'award_joining_bonus failed for user %s', user.id
+        )
+
     session_id = uuid.uuid4().hex
     user.active_session_id = session_id
     user.save(update_fields=['active_session_id'])
@@ -297,6 +322,10 @@ def register_user(
 
 
 def create_demo_session() -> dict:
+    # Demo accounts are only ever created in the demo database. The request is
+    # routed there by core/demo_middleware.py; refuse rather than fall back.
+    if not is_demo_db():
+        raise RuntimeError('Demo sessions can only be created in the demo database')
     demo_id = f'DEMO_{"".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))}'
     expires_at = timezone.now() + timedelta(minutes=settings.DEMO_SESSION_MINUTES)
     user = User.objects.create(
@@ -326,51 +355,106 @@ def create_demo_session() -> dict:
     return {'demoId': demo_id, 'token': token, 'expiresAt': expires_at.isoformat()}
 
 
-def login_user(phone: str, password: str) -> dict:
+def login_user(phone: str, password: str, *, request=None) -> dict:
     user = User.objects.filter(phone=phone, role=User.Role.USER).first()
-    if not user or not user.password_hash:
+    if not user and not is_demo_db():
+        # Not a live player. Demo accounts made in the console's Demo section
+        # sign in through the same form, but live in the demo database. A live
+        # account always wins: a phone registered on live never reaches here.
+        demo_login = _login_demo_account(phone, password, request)
+        if demo_login is not None:
+            return demo_login
+    return _issue_player_login(user, phone, password, request)
+
+
+def _issue_player_login(user: User | None, phone, password: str, request, *, demo: bool = False) -> dict:
+    if not verify_password('player', phone, user, password, request):
         raise ValueError('Invalid credentials')
     if user.account_status != User.AccountStatus.ACTIVE:
         raise ValueError('Account suspended')
-    if not _check_password(password, user.password_hash):
-        raise ValueError('Invalid credentials')
     session_id = uuid.uuid4().hex
     user.last_login_at = timezone.now()
     user.active_session_id = session_id
     user.save(update_fields=['last_login_at', 'active_session_id'])
     payload = {'sub': user.id, 'role': User.Role.USER, 'sid': session_id}
     prefs = get_user_settings(user)
-    if prefs and prefs.is_demo:
+    # The 'demo' type is what routes the token to the demo database.
+    if demo or (prefs and prefs.is_demo):
         payload['type'] = 'demo'
-    return {'token': sign_token(payload, tenant=get_current_tenant_id()), 'userId': user.id}
+    result = {'token': sign_token(payload, tenant=get_current_tenant_id()), 'userId': user.id}
+    if demo:
+        result['demo'] = True
+    return result
 
 
-def login_admin(username: str, password: str) -> dict:
-    admin = User.objects.filter(
-        username=username,
-        role=User.Role.ADMIN,
-        account_status=User.AccountStatus.ACTIVE,
-    ).first()
-    if not admin or not admin.password_hash or not _check_password(password, admin.password_hash):
+def _login_demo_account(phone: str, password: str, request) -> dict | None:
+    """Sign in a console-made demo account, or ``None`` if there is none."""
+    from core import demo_environment
+
+    if not demo_environment.is_enabled():
+        return None
+    try:
+        demo_environment.ensure_ready()
+    except demo_environment.DemoUnavailable:
+        return None
+    with use_db(DEMO_DB_ALIAS):
+        user = User.objects.filter(phone=phone, role=User.Role.USER).first()
+        if user is None:
+            return None
+        return _issue_player_login(user, phone, password, request, demo=True)
+
+
+def login_admin(username: str, password: str, *, request=None) -> dict:
+    # Console accounts sign in with the email stored as their username.
+    # Matching is case-insensitive so a capitalised address still works,
+    # and the original short username (the seeded owner) keeps working too.
+    key = (username or '').strip()
+    admin = (
+        User.objects.filter(
+            username__iexact=key,
+            role=User.Role.ADMIN,
+            account_status=User.AccountStatus.ACTIVE,
+        ).first()
+        if key
+        else None
+    )
+    if not verify_password('admin', key, admin, password, request):
         raise ValueError('Invalid credentials')
-    # Admins may be signed in on several devices/browsers at once, so unlike
-    # login_user this neither rotates active_session_id nor embeds a 'sid' —
-    # earlier admin tokens stay valid until they expire.
     admin.last_login_at = timezone.now()
-    admin.save(update_fields=['last_login_at'])
     return {
-        'token': sign_token(
-            {'sub': admin.id, 'role': admin.role},
-            tenant=get_current_tenant_id(),
-        ),
+        # One console session per account: this login signs out any other.
+        'token': start_admin_session(admin, update_fields=['last_login_at']),
         'role': admin.role,
         # Returned so the caller can attribute the login-history row.
         'adminId': admin.id,
     }
 
 
+def start_admin_session(admin: User, update_fields: list[str] | None = None) -> str:
+    """Make a new token the only console session ``admin`` holds.
+
+    The fresh session id replaces ``active_session_id``, so every token issued
+    to this account before, on any device, stops verifying
+    (core/middleware.py). ``update_fields`` saves other pending changes to the
+    row in the same write.
+    """
+    session_id = uuid.uuid4().hex
+    admin.active_session_id = session_id
+    admin.save(update_fields=['active_session_id', *(update_fields or [])])
+    return sign_token(
+        {'sub': admin.id, 'role': User.Role.ADMIN, 'sid': session_id},
+        tenant=get_current_tenant_id(),
+    )
+
+
+def end_admin_sessions(admin: User) -> None:
+    """Sign ``admin`` out everywhere. No token matches an empty session id."""
+    admin.active_session_id = None
+    admin.save(update_fields=['active_session_id'])
+
+
 def change_password(user_id: int, current_password: str, new_password: str) -> dict:
-    """Player-initiated password change. Verifies the current password first."""
+    """Signed-in password change (player or admin). Verifies the current password first."""
     user = User.objects.filter(id=user_id).first()
     if not user:
         raise ValueError('Account not found')
@@ -383,6 +467,11 @@ def change_password(user_id: int, current_password: str, new_password: str) -> d
     if new_password == current_password:
         raise ValueError('New password must be different from the current one')
     user.password_hash = _hash_password(new_password)
+    if user.role == User.Role.ADMIN:
+        # Every other device is signed out. This one carries on with the new
+        # token, which the caller must store in place of the old one.
+        token = start_admin_session(user, update_fields=['password_hash', 'updated_at'])
+        return {'updated': True, 'token': token}
     user.save(update_fields=['password_hash', 'updated_at'])
     return {'updated': True}
 
@@ -421,7 +510,9 @@ SOCIAL_LINKS_DEFAULTS = {
     'facebook': '',
     'instagram': '',
     'twitter': '',
-    'whatsapp': 'https://wa.link/mahakalworld',
+    # 'whatsapp': 'https://wa.link/mahakalworld',
+    'whatsapp': '',
+
 }
 
 
@@ -462,11 +553,28 @@ def _has_open_withdrawal(user_id: int) -> bool:
     ).exists()
 
 
+# A deposit still waiting on an admin decision. `processing` counts too: the
+# console lists it under the Pending tab (admin_services.CASHIER_TABS), same
+# as an open withdrawal.
+_OPEN_DEPOSIT_STATUSES = (Transaction.Status.PENDING, Transaction.Status.PROCESSING)
+
+PENDING_DEPOSIT_MESSAGE = (
+    'You already have a deposit request pending. You can place a new one '
+    'once it has been approved or rejected.'
+)
+
+
+def _has_open_deposit(user_id: int) -> bool:
+    return Transaction.objects.filter(
+        user_id=user_id,
+        type=Transaction.TxType.DEPOSIT,
+        status__in=_OPEN_DEPOSIT_STATUSES,
+    ).exists()
+
+
 def get_wallet(user_id: int) -> dict:
     _require_player(user_id)
-    wallet, _ = Wallet.objects.get_or_create(
-        user_id=user_id, defaults={'currency': BACKEND_CURRENCY}
-    )
+    wallet, _ = Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': 'INR'})
     main = float(wallet.main_balance)
     locked = float(wallet.locked_balance)
     bonus = float(wallet.bonus_balance)
@@ -485,7 +593,10 @@ def get_wallet(user_id: int) -> dict:
         # Only one withdrawal may await review at a time (create_withdrawal);
         # the withdraw page uses this to lock its form until the admin acts.
         'hasPendingWithdrawal': _has_open_withdrawal(user_id),
-        'currency': present_currency(wallet.currency),
+        # Same rule for deposits (create_deposit): the deposit page locks its
+        # form until the open request is approved or rejected.
+        'hasPendingDeposit': _has_open_deposit(user_id),
+        'currency': wallet.currency,
         # Withdrawable cash. Deliberately excludes `bonus`: bonus money is
         # credited on award but can only be staked, never cashed out, until
         # wagering converts it into the real balance (bonus_services).
@@ -668,7 +779,7 @@ def create_deposit(
     user_id: int,
     amount: float,
     payment_method: str,
-    currency: str = BACKEND_CURRENCY,
+    currency: str = 'INR',
     reference_number: str | None = None,
     payment_proof_url: str | None = None,
     *,
@@ -677,13 +788,26 @@ def create_deposit(
     affiliate_click_id=None,
     client_ip: str | None = None,
 ) -> dict:
+    """Player action: request a deposit.
+
+    A player may have only one deposit awaiting review: a new request is
+    refused until the admin approves or rejects the open one.
+    """
     _require_player(user_id)
     if amount <= 0:
         raise ValueError('Amount must be greater than zero')
-    currency = store_currency(currency)
+    # Checked before opening a transaction so a repeat click fails fast. The
+    # locked re-check below is what actually serialises two requests at once.
+    if _has_open_deposit(user_id):
+        raise ValueError(PENDING_DEPOSIT_MESSAGE)
     reference_number = _normalize_deposit_reference(reference_number)
     Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': currency})
     with tenant_atomic():
+        # Re-check under the wallet row lock so two requests fired together
+        # queue here — the second then sees the first's pending row.
+        Wallet.objects.select_for_update().get(user_id=user_id)
+        if _has_open_deposit(user_id):
+            raise ValueError(PENDING_DEPOSIT_MESSAGE)
         if reference_number:
             _assert_unique_deposit_reference(reference_number)
         tx = Transaction.objects.create(
@@ -850,11 +974,43 @@ def _format_destination(payment_method: str, destination: dict | None) -> str:
     return ' | '.join(parts)[:255]
 
 
+# Most a player may withdraw over UPI in one IST calendar day. Counts every UPI
+# withdrawal raised that day that was not turned down (pending, processing and
+# paid), so splitting a large payout into several requests does not get round it.
+UPI_DAILY_WITHDRAWAL_LIMIT = Decimal('5000')
+UPI_DAILY_LIMIT_MESSAGE = 'Only ₹5,000 is allowed per day on UPI withdrawals.'
+
+
+def _upi_withdrawn_today(user_id: int) -> Decimal:
+    ist_today = timezone.now().astimezone(IST).date()
+    start = datetime.combine(ist_today, time.min, tzinfo=IST)
+    end = datetime.combine(ist_today + timedelta(days=1), time.min, tzinfo=IST)
+    total = Transaction.objects.filter(
+        user_id=user_id,
+        type=Transaction.TxType.WITHDRAWAL,
+        payment_method='upi',
+        status__in=(
+            Transaction.Status.PENDING,
+            Transaction.Status.PROCESSING,
+            Transaction.Status.COMPLETED,
+        ),
+        created_at__gte=start,
+        created_at__lt=end,
+    ).aggregate(total=Sum('amount'))['total']
+    return total or Decimal('0')
+
+
+def _check_upi_daily_limit(user_id: int, amount) -> None:
+    if _upi_withdrawn_today(user_id) + Decimal(str(amount)) > UPI_DAILY_WITHDRAWAL_LIMIT:
+        raise ValueError(UPI_DAILY_LIMIT_MESSAGE)
+
+
 def create_withdrawal(
     user_id: int,
     amount: float,
     payment_method: str,
     destination: dict | None = None,
+    bank_account_id: int | None = None,
 ) -> dict:
     """Player action: request a payout of real money.
 
@@ -865,12 +1021,23 @@ def create_withdrawal(
 
     ``destination`` carries the method-specific payout details (UPI id, bank
     account, crypto wallet); they are validated and stored on the transaction
-    so an admin can actually pay the request out.
+    so an admin can actually pay the request out. For a bank transfer the
+    player may instead name one of their saved accounts (``bank_account_id``,
+    see core.bank_accounts); its details are copied onto the transaction the
+    same way, so a later edit to the saved account does not change this one.
 
     A player may have only one withdrawal awaiting review: a new request is
     refused until the admin approves or rejects the open one.
     """
+    from core import bank_accounts
+
     _require_player(user_id)
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError('Enter a valid amount.')
+    if bank_account_id is not None:
+        if payment_method != 'bank_transfer':
+            raise ValueError('A saved bank account can only be used for a bank transfer.')
+        destination = bank_accounts.withdrawal_destination(user_id, bank_account_id)
     reference = _format_destination(payment_method, destination)
     wallet_data = get_wallet(user_id)
     # Checked ahead of the balance: the open request's hold has already shrunk
@@ -883,7 +1050,9 @@ def create_withdrawal(
             'wagering requirement before they can be withdrawn.'
         )
     if amount < 500:
-        raise ValueError('Minimum withdrawal is USDT 5')
+        raise ValueError('Minimum withdrawal is ₹500')
+    if payment_method == 'upi':
+        _check_upi_daily_limit(user_id, amount)
 
     with tenant_atomic():
         # Re-check under the wallet row lock so two requests fired together
@@ -891,11 +1060,12 @@ def create_withdrawal(
         Wallet.objects.select_for_update().get(user_id=user_id)
         if _has_open_withdrawal(user_id):
             raise ValueError(PENDING_WITHDRAWAL_MESSAGE)
+        if payment_method == 'upi':
+            _check_upi_daily_limit(user_id, amount)
         tx = Transaction.objects.create(
             user_id=user_id,
             type=Transaction.TxType.WITHDRAWAL,
             amount=Decimal(str(amount)),
-            currency=BACKEND_CURRENCY,
             status=Transaction.Status.PENDING,
             payment_method=payment_method,
             reference_number=reference,
@@ -914,6 +1084,9 @@ def create_withdrawal(
             'payment_processing',
         ):
             WithdrawalStage.objects.create(transaction=tx, stage=stage, status='pending')
+        if bank_account_id is not None:
+            # Puts this account first on the withdraw page next time.
+            bank_accounts.mark_used(user_id, bank_account_id)
 
     # The withdrawal now waits for the product admin to approve or reject it
     # (see approve_withdrawal / reject_withdrawal).
@@ -1144,6 +1317,10 @@ def list_active_banners():
             'title': b.title,
             'image_url': b.image_url,
             'link_url': b.link_url,
+            # poster | image_left | image_right — how the slide is laid out.
+            'layout': b.layout or 'poster',
+            'description': b.description,
+            'button_text': b.button_text,
         }
         for b in Banner.objects.filter(status='active').order_by('sort_order', 'id')
     ]
@@ -1158,6 +1335,10 @@ def list_active_promotion_posters():
             'title': p.title,
             'image_url': p.image_url,
             'link_url': p.link_url,
+            # poster | image_left | image_right — how the card is laid out.
+            'layout': p.layout or 'poster',
+            'description': p.description,
+            'button_text': p.button_text,
         }
         for p in PromotionPoster.objects.filter(status='active').order_by('sort_order', 'id')
     ]
@@ -1212,32 +1393,25 @@ def place_bet(user_id: int, game_id: int, amount: float, odds: float | None = No
 
 def get_dashboard_stats() -> dict:
     now = timezone.now()
-    today = now.date()
+    today = timezone.localdate(now)
     yesterday = today - timedelta(days=1)
     users_qs = _player_users()
     # Same day the Deposits/Withdrawals pages use: an IST calendar day on
-    # created_at (see _apply_cashier_date_range). A plain __date lookup runs
-    # in settings.TIME_ZONE (UTC), which drops anything raised between 00:00
-    # and 05:30 IST onto the previous day, and updated_at is auto_now so a
+    # created_at (see _apply_cashier_date_range), pinned to IST rather than
+    # settings.TIME_ZONE. updated_at is auto_now so a
     # later save would move the row onto a different day. Counting completed
     # rows in this window makes "Today: Sum of Deposits" equal the Approved
     # sum when that page's Created filter is today.
     #
-    # A manual wallet adjustment (see wallet_adjustment()) is stored as
-    # type=adjustment rather than deposit/withdrawal, but it credits or debits
-    # real balance just the same, and the Deposits/Withdrawals console pages
-    # already fold it in by the sign of the amount (see _cashier_type_filter
-    # in admin_services.py). Adjustment rows are signed (debit negative), so
-    # amounts are summed by magnitude.
+    # Payments only: a manual wallet adjustment (see
+    # admin_services.wallet_adjustment) is never a deposit or a withdrawal.
+    # The Deposits page totals it separately from payment deposits, and this
+    # matches that page's payment totals.
     ist_today = now.astimezone(IST).date()
     ist_start = datetime.combine(ist_today, time.min, tzinfo=IST)
     ist_end = datetime.combine(ist_today + timedelta(days=1), time.min, tzinfo=IST)
-    deposit_type_filter = Q(type=Transaction.TxType.DEPOSIT) | Q(
-        type=Transaction.TxType.ADJUSTMENT, amount__gte=0
-    )
-    withdrawal_type_filter = Q(type=Transaction.TxType.WITHDRAWAL) | Q(
-        type=Transaction.TxType.ADJUSTMENT, amount__lt=0
-    )
+    deposit_type_filter = Q(type=Transaction.TxType.DEPOSIT)
+    withdrawal_type_filter = Q(type=Transaction.TxType.WITHDRAWAL)
     deposits_today = Transaction.objects.filter(
         deposit_type_filter,
         status=Transaction.Status.COMPLETED,
@@ -1331,6 +1505,15 @@ def admin_create_user(
         raise ValueError('Password must be at least 6 characters')
     if User.objects.filter(phone=phone, role=User.Role.USER).exists():
         raise ValueError('Phone number already registered')
+    # Sign-in checks live first, so a demo account on a live player's number
+    # could never be signed into.
+    if is_demo_db() and User.objects.using(LIVE_DB_ALIAS).filter(
+        phone=phone, role=User.Role.USER
+    ).exists():
+        raise ValueError(
+            'This phone number belongs to a live player. Use a different number '
+            'for a demo account.'
+        )
 
     password_hash = _hash_password(password)
     voice_id = f'AI_EXEC_{random.randint(1, 50):03d}'
@@ -1397,6 +1580,176 @@ def _optional_date(value):
         return None
 
 
+def _money(value) -> float:
+    return round(float(value or 0), 2)
+
+
+def _blank_player_figures() -> dict:
+    return {
+        'deposits': 0.0,
+        'withdrawals': 0.0,
+        'bonus_given': 0.0,
+        'total_bet': 0.0,
+        'winning': 0.0,
+        'loss': 0.0,
+        'affiliate_earning': 0.0,
+        'casino_bet': 0.0,
+        'casino_pl': 0.0,
+        'sports_bet': 0.0,
+        'sports_pl': 0.0,
+    }
+
+
+_ROUND_SUM_KEYS = (
+    'casino_bet',
+    'casino_settled_bet',
+    'casino_win',
+    'sports_bet',
+    'sports_settled_bet',
+    'sports_win',
+)
+
+
+def _player_round_sums(user_ids: list[int]) -> dict[int, dict]:
+    """Casino and sports stake / settled stake / win per player, as Decimals.
+
+    A round is sports when its game is a sports game: the game's category slug
+    is a sports category, or the category row it points at is flagged
+    ``is_sports``. A round with no ``game_id`` is classified by the game of its
+    session instead. A round whose game or session row is missing is casino.
+
+    The games are classified once, in SQL (so the slug match keeps the
+    column's collation), and the rounds are summed per (player, game) without
+    joining the catalog. Joining games, categories and sessions for every
+    round made the old single query read five extra rows per round. Only
+    players with at least one round appear in the result.
+    """
+    from core.repositories import sports_category_slugs
+
+    slugs = list(sports_category_slugs())
+    sports_games = set(
+        Game.objects.filter(Q(category__in=slugs) | Q(category_ref__is_sports=True))
+        .values_list('id', flat=True)
+    )
+    settled = Q(settle_status=GameRound.SettleStatus.SETTLED)
+    sums = {
+        'bet': Sum('bet_amount'),
+        'settled_bet': Sum('bet_amount', filter=settled),
+        'win': Sum('win_amount', filter=settled),
+    }
+    totals: dict[int, dict] = {}
+
+    def add(user_id, game_id, row):
+        bucket = totals.get(user_id)
+        if bucket is None:
+            bucket = totals[user_id] = dict.fromkeys(_ROUND_SUM_KEYS, Decimal('0'))
+        side = 'sports' if game_id in sports_games else 'casino'
+        bucket[f'{side}_bet'] += row['bet'] or 0
+        bucket[f'{side}_settled_bet'] += row['settled_bet'] or 0
+        bucket[f'{side}_win'] += row['win'] or 0
+
+    with_game = (
+        GameRound.objects.filter(user_id__in=user_ids, game_id__isnull=False)
+        .values('user_id', 'game_id')
+        .annotate(**sums)
+        .order_by()
+    )
+    for row in with_game:
+        add(row['user_id'], row['game_id'], row)
+    # Rounds the provider reported without a game: classified by the session's
+    # game. ``session__game_id`` is NULL when the session row is missing.
+    without_game = (
+        GameRound.objects.filter(user_id__in=user_ids, game_id__isnull=True)
+        .values('user_id', 'session__game_id')
+        .annotate(**sums)
+        .order_by()
+    )
+    for row in without_game:
+        add(row['user_id'], row['session__game_id'], row)
+    return totals
+
+
+def _player_list_figures(user_ids: list[int]) -> dict[int, dict]:
+    """Lifetime money columns for the admin Users table, one query per source.
+
+    Deposits and withdrawals are completed payments only, like the cashier
+    pages' payment totals: a manual wallet adjustment is never counted as
+    either. Bonus is what was awarded, not the
+    bonus wallet left. Bet columns are stake volume, including bets still
+    open. Winning, loss and P/L use settled play only, from the player's side:
+    winning is money paid back, loss is settled stake that was not paid back,
+    and P/L is winning minus settled stake (negative when the player is down).
+    Casino and sports are split the same way the reports split them; exchange
+    sport bets are added on the sports side.
+    """
+    figures = {uid: _blank_player_figures() for uid in user_ids}
+    if not user_ids:
+        return figures
+
+    deposit_q = Q(type=Transaction.TxType.DEPOSIT)
+    withdraw_q = Q(type=Transaction.TxType.WITHDRAWAL)
+    for row in (
+        # Only these two types can reach either sum. Saying so in the WHERE
+        # lets MySQL use idx_tx_type_status instead of reading every bet
+        # settlement (nearly all of the table) and discarding it.
+        Transaction.objects.filter(
+            user_id__in=user_ids,
+            status=Transaction.Status.COMPLETED,
+            type__in=[
+                Transaction.TxType.DEPOSIT,
+                Transaction.TxType.WITHDRAWAL,
+            ],
+        )
+        .values('user_id')
+        .annotate(
+            deposits=Sum(Abs('amount'), filter=deposit_q),
+            withdrawals=Sum(Abs('amount'), filter=withdraw_q),
+        )
+    ):
+        bucket = figures[row['user_id']]
+        bucket['deposits'] = _money(row['deposits'])
+        bucket['withdrawals'] = _money(row['withdrawals'])
+
+    for row in (
+        UserBonus.objects.filter(user_id__in=user_ids)
+        .values('user_id')
+        .annotate(total=Sum('amount'))
+    ):
+        figures[row['user_id']]['bonus_given'] = _money(row['total'])
+
+    from core.affiliate_models import AffiliateReferral
+
+    for row in (
+        AffiliateReferral.objects.filter(user_id__in=user_ids)
+        .values('user_id')
+        .annotate(earned=Sum('lifetime_commission'))
+    ):
+        figures[row['user_id']]['affiliate_earning'] = _money(row['earned'])
+
+    settled_bet = {}
+    payout = {}
+    for user_id, row in _player_round_sums(user_ids).items():
+        bucket = figures[user_id]
+        casino_settled = _money(row['casino_settled_bet'])
+        casino_win = _money(row['casino_win'])
+        sports_settled = _money(row['sports_settled_bet'])
+        sports_win = _money(row['sports_win'])
+        bucket['casino_bet'] = _money(row['casino_bet'])
+        bucket['casino_pl'] = _money(casino_win - casino_settled)
+        bucket['sports_bet'] = _money(row['sports_bet'])
+        bucket['sports_pl'] = _money(sports_win - sports_settled)
+        settled_bet[user_id] = casino_settled + sports_settled
+        payout[user_id] = casino_win + sports_win
+
+    for uid, bucket in figures.items():
+        won = _money(payout.get(uid, 0))
+        staked = _money(settled_bet.get(uid, 0))
+        bucket['winning'] = won
+        bucket['loss'] = _money(staked - won) if staked > won else 0.0
+        bucket['total_bet'] = _money(bucket['casino_bet'] + bucket['sports_bet'])
+    return figures
+
+
 def list_users(
     status: str | None = None,
     limit: int | None = 50,
@@ -1418,7 +1771,15 @@ def list_users(
     applied in the query, so an older account is found even when it would have
     fallen outside a page of the newest rows.
     """
-    qs = _player_users().select_related('wallet', 'usersetting')
+    # Only the columns player_list_rows reads, so a full listing does not load
+    # (or build models from) password hashes, 2FA secrets and session ids.
+    # Reading any other field on these rows would cost a query per row; the
+    # query-count test in core/test_performance.py guards against that.
+    qs = (
+        _player_users()
+        .select_related('wallet', 'usersetting')
+        .only(*PLAYER_LIST_ROW_FIELDS)
+    )
     if status:
         qs = qs.filter(account_status=status)
 
@@ -1469,19 +1830,49 @@ def list_users(
         qs = list(ordered[offset:])
     else:
         qs = list(ordered[offset : offset + max(0, limit)])
+    return player_list_rows(qs)
 
+
+# Every field player_list_rows reads. Pass to ``.only()`` together with
+# ``select_related('wallet', 'usersetting')``.
+PLAYER_LIST_ROW_FIELDS = (
+    'id',
+    'username',
+    'full_name',
+    'phone',
+    'country_code',
+    'state',
+    'signup_ip',
+    'created_by',
+    'account_status',
+    'created_at',
+    'last_login_at',
+    'wallet__main_balance',
+    'wallet__bonus_balance',
+    'usersetting__affiliate_id',
+    'usersetting__agent_id',
+)
+
+
+def player_list_rows(users: list) -> list[dict]:
+    """The admin Users table's row for each of ``users``, in the same order.
+
+    The Users report builds its rows from here too, so the download carries
+    exactly the figures the page shows. Pass users loaded with
+    ``select_related('wallet', 'usersetting')``.
+    """
     # Resolve agent / affiliate display names in bulk so the listing stays at a
     # fixed number of queries regardless of page size.
     agent_ids = set()
     affiliate_ids = set()
-    for u in qs:
+    for u in users:
         prefs = get_user_settings(u)
         if prefs and prefs.agent_id:
             agent_ids.add(prefs.agent_id)
         if prefs and prefs.affiliate_id:
             affiliate_ids.add(prefs.affiliate_id)
     agent_names: dict = {}
-    affiliate_names: dict = {}
+    affiliate_meta: dict = {}
     if agent_ids:
         from core.agent_models import Agent
 
@@ -1491,17 +1882,23 @@ def list_users(
     if affiliate_ids:
         from core.affiliate_models import Affiliate
 
-        affiliate_names = dict(
-            Affiliate.objects.filter(id__in=affiliate_ids).values_list('id', 'name')
-        )
+        affiliate_meta = {
+            row['id']: row
+            for row in Affiliate.objects.filter(id__in=affiliate_ids).values(
+                'id', 'name', 'code'
+            )
+        }
+
+    figures = _player_list_figures([u.id for u in users])
 
     result = []
-    for u in qs:
+    for u in users:
         try:
             w = u.wallet
         except Wallet.DoesNotExist:
             w = None
         prefs = get_user_settings(u)
+        affiliate = affiliate_meta.get(prefs.affiliate_id) if prefs else None
         result.append({
             'id': u.id,
             'username': u.username,
@@ -1519,11 +1916,13 @@ def list_users(
             'affiliate_id': prefs.affiliate_id if prefs else None,
             'agent_id': prefs.agent_id if prefs else None,
             'agent_name': agent_names.get(prefs.agent_id) if prefs else None,
-            'affiliate_name': affiliate_names.get(prefs.affiliate_id) if prefs else None,
+            'affiliate_name': affiliate['name'] if affiliate else None,
+            'affiliate_code': affiliate['code'] if affiliate else None,
             'account_status': u.account_status,
             'created_at': u.created_at.isoformat(),
             'last_login_at': u.last_login_at.isoformat() if u.last_login_at else None,
             'main_balance': float(w.main_balance) if w else 0,
             'bonus_balance': float(w.bonus_balance) if w else 0,
+            **figures.get(u.id, _blank_player_figures()),
         })
     return result

@@ -9,18 +9,11 @@ Three ideas run through the whole module and are worth reading before the code:
 
 **Scope.** An agent may only ever see itself and its downline. That is not a
 filter applied per query — it is :func:`downline_ids` / :func:`downline_player_ids`,
-called once at the top of every read, and there is no code path that queries
-``sport_bets`` or ``users`` without one of them. Forgetting it in a new report
-would leak the whole book to a bottom-rung agent, so no report builds its own.
+called once at the top of every read. Forgetting it in a new report would leak
+the whole book to a bottom-rung agent, so no report builds its own.
 
-**Sign convention.** Every stored money column on ``sport_bets`` is signed from
-the HOUSE's point of view: ``profit_loss`` positive means the house won. The
-panel prints most numbers from the MEMBER's point of view, so exactly one
-function flips the sign — :func:`_split_pl` — and every report goes through it.
-
-**Casino vs sports.** Casino play lives in ``game_rounds`` (aggregator
-callbacks); exchange play lives in ``sport_bets``. Aggregator games in a sports
-category count as sports, so a Sportsbook round is never reported as casino
+**Casino vs sports.** All play lives in ``game_rounds``. Games in a sports
+category count as sports, so a sportsbook round is never reported as casino
 revenue. :func:`_casino_totals` and :func:`_sports_totals` own that split.
 """
 
@@ -39,14 +32,13 @@ from django.db.models import Count, DecimalField, F, Q, Sum, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from core.agent_models import (Agent, AgentAuditLog, AgentSettlement,
-                               AgentTransfer, SportBet, SportEvent,
-                               SportMarket)
+from core import file_log_store
+from core.agent_models import Agent, AgentAuditLog, AgentSettlement, AgentTransfer
 from core.auth_jwt import sign_token
+from core.login_protection import verify_password
 from core.models import (Game, GameRound, PlatformSetting, Transaction, User,
                          UserSetting, Wallet)
 from core.repositories import sports_category_slugs
-from core.money import BACKEND_CURRENCY, present_currency
 from core.services import _check_password, hash_password
 from tenants.state import get_current_tenant_id, tenant_atomic
 
@@ -83,7 +75,7 @@ DEFAULT_PROGRAM_SETTINGS = {
     'min_partnership': 0,
     'max_partnership': 100,
     'review_hours': 24,
-    'currency': BACKEND_CURRENCY,
+    'currency': 'INR',
 }
 
 MONEY = DecimalField(max_digits=20, decimal_places=2)
@@ -110,16 +102,16 @@ def audit(agent_id, action, *, actor_id=None, actor_label=None,
     """Record an action. Never raises — an audit failure must not undo the work
     that was already done."""
     try:
-        AgentAuditLog.objects.create(
-            agent_id=agent_id,
-            actor_id=actor_id,
-            actor_label=(actor_label or '')[:100] or None,
-            action=action[:60],
-            target_type=target_type,
-            target_id=target_id,
-            metadata=metadata,
-            ip_address=ip,
-        )
+        file_log_store.append(file_log_store.AGENT_AUDIT, {
+            'agent_id': agent_id,
+            'actor_id': actor_id,
+            'actor_label': (actor_label or '')[:100] or None,
+            'action': action[:60],
+            'target_type': target_type,
+            'target_id': target_id,
+            'metadata': metadata,
+            'ip_address': ip,
+        })
     except Exception:
         logger.exception('failed to write agent audit log')
 
@@ -274,39 +266,18 @@ def _casino_totals(player_ids, start, end) -> dict:
 
 
 def _sports_totals(player_ids, start, end) -> dict:
-    """Exchange bets plus aggregator rounds on a sports-category game."""
-    bets = SportBet.objects.filter(
-        user_id__in=player_ids, placed_at__range=(start, end)
-    )
-    exchange = bets.aggregate(
-        stake=_money('stake'),
-        pl=_money('profit_loss'),
-        commission=_money('commission'),
-        count=Count('id'),
-    )
-    # Member wins are the losing side of the book, summed on their own rather
-    # than clamped off the net. Netting first would report a player who won 500
-    # and lost 400 as having won 100, which is not what "Sports Wins" means.
-    exchange_wins = bets.filter(profit_loss__lt=0).aggregate(
-        total=_money('profit_loss')
-    )['total']
+    """Aggregator rounds on a sports-category game."""
     rounds = (
         GameRound.objects.filter(user_id__in=player_ids, created_at__range=(start, end))
         .filter(game__category__in=_sports_categories())
         .aggregate(bets=_money('bet_amount'), wins=_money('win_amount'), count=Count('id'))
     )
-
-    stake = Decimal(exchange['stake']) + Decimal(rounds['bets'])
-    # Exchange P&L is already house-signed; aggregator rounds are stake - win.
-    house_pl = Decimal(exchange['pl']) + Decimal(rounds['bets']) - Decimal(rounds['wins'])
-    # "Wins" on this panel means what the members took off the house.
-    wins = Decimal(rounds['wins']) - Decimal(exchange_wins)
     return {
-        'bets': _q(stake),
-        'wins': _q(wins),
-        'pl': _q(house_pl),
-        'commission': _q(exchange['commission']),
-        'count': exchange['count'] + rounds['count'],
+        'bets': _q(rounds['bets']),
+        'wins': _q(rounds['wins']),
+        'pl': _q(Decimal(rounds['bets']) - Decimal(rounds['wins'])),
+        'commission': 0.0,
+        'count': rounds['count'],
     }
 
 
@@ -337,11 +308,9 @@ def _login_payload(agent: Agent, ip=None) -> dict:
     }
 
 
-def login(username: str, password: str, *, ip=None) -> dict:
+def login(username: str, password: str, *, ip=None, request=None) -> dict:
     agent = Agent.objects.filter(username=(username or '').strip()).first()
-    if not agent or not agent.password_hash:
-        raise ValueError('Invalid username or password')
-    if not _check_password(password or '', agent.password_hash):
+    if not verify_password('agent', username, agent, password, request):
         raise ValueError('Invalid username or password')
 
     # Status is checked only after the password, so a wrong password and a
@@ -403,7 +372,7 @@ def get_identity(agent: Agent) -> dict:
         'level': agent.level,
         'levelLabel': agent.get_level_display(),
         'canCreate': agent.can_create_below,
-        'currency': present_currency(agent.currency),
+        'currency': agent.currency,
         'timezone': agent.timezone,
         'creditReference': _q(agent.credit_reference),
         'balance': _q(agent.balance),
@@ -453,18 +422,10 @@ def get_dashboard(agent: Agent, from_value=None, to_value=None) -> dict:
         GameRound.objects.filter(
             user_id__in=player_ids, created_at__range=(start, end)
         ).values_list('user_id', flat=True)
-    ) | set(
-        SportBet.objects.filter(
-            user_id__in=player_ids, placed_at__range=(start, end)
-        ).values_list('user_id', flat=True)
     )
     last_hour_ids = set(
         GameRound.objects.filter(
             user_id__in=player_ids, created_at__gte=hour_ago
-        ).values_list('user_id', flat=True)
-    ) | set(
-        SportBet.objects.filter(
-            user_id__in=player_ids, placed_at__gte=hour_ago
         ).values_list('user_id', flat=True)
     )
 
@@ -497,8 +458,6 @@ def get_dashboard(agent: Agent, from_value=None, to_value=None) -> dict:
         'revenue': {'sports': sports['pl'], 'casino': casino['pl']},
         'topWinningPlayers': _top_players(player_ids, start, end, winners=True),
         'topLosingPlayers': _top_players(player_ids, start, end, winners=False),
-        'topWinningMarkets': _top_markets(player_ids, start, end, winners=True),
-        'topLosingMarkets': _top_markets(player_ids, start, end, winners=False),
         'depositCountTop10': _deposit_count_top(player_ids, start, end),
         'depositMaxTop10': _deposit_max_top(player_ids, start, end),
         'withdrawCountTop10': _withdraw_count_top(player_ids, start, end),
@@ -527,25 +486,7 @@ def _player_stats_rows(player_ids, start, end, limit: int = 50) -> list[dict]:
         .values('user_id')
         .annotate(bets=_money('bet_amount'), wins=_money('win_amount'))
     }
-    exchange = {
-        row['user_id']: row
-        for row in SportBet.objects
-        .filter(user_id__in=player_ids, placed_at__range=(start, end))
-        .values('user_id')
-        .annotate(stake=_money('stake'), pl=_money('profit_loss'))
-    }
-    # Winning bets only, for the same reason as in _sports_totals: the Wins
-    # column is a gross figure, not the net position dressed up as one.
-    exchange_wins = {
-        row['user_id']: row['won']
-        for row in SportBet.objects
-        .filter(user_id__in=player_ids, placed_at__range=(start, end),
-                profit_loss__lt=0)
-        .values('user_id')
-        .annotate(won=_money('profit_loss'))
-    }
-
-    active_ids = set(casino) | set(sports_rounds) | set(exchange)
+    active_ids = set(casino) | set(sports_rounds)
     if not active_ids:
         return []
 
@@ -559,18 +500,12 @@ def _player_stats_rows(player_ids, start, end, limit: int = 50) -> list[dict]:
         wallet = wallets.get(user.id)
         c = casino.get(user.id, {})
         sr = sports_rounds.get(user.id, {})
-        ex = exchange.get(user.id, {})
 
         casino_bets = Decimal(c.get('bets') or 0)
         casino_wins = Decimal(c.get('wins') or 0)
-        sports_bets = Decimal(sr.get('bets') or 0) + Decimal(ex.get('stake') or 0)
-        exchange_pl = Decimal(ex.get('pl') or 0)
-        sports_wins = (
-            Decimal(sr.get('wins') or 0) - Decimal(exchange_wins.get(user.id) or 0)
-        )
-        sports_pl = (
-            Decimal(sr.get('bets') or 0) - Decimal(sr.get('wins') or 0) + exchange_pl
-        )
+        sports_bets = Decimal(sr.get('bets') or 0)
+        sports_wins = Decimal(sr.get('wins') or 0)
+        sports_pl = sports_bets - sports_wins
 
         rows.append({
             'userId': user.id,
@@ -591,11 +526,11 @@ def _player_stats_rows(player_ids, start, end, limit: int = 50) -> list[dict]:
 def _top_players(player_ids, start, end, *, winners: bool, limit: int = 5):
     """Top members by their OWN result, so "winning" means the member won."""
     rows = (
-        SportBet.objects
-        .filter(user_id__in=player_ids, placed_at__range=(start, end),
-                status__in=SportBet.SETTLED_STATUSES)
+        GameRound.objects
+        .filter(user_id__in=player_ids, created_at__range=(start, end),
+                settle_status=GameRound.SettleStatus.SETTLED)
         .values('user_id')
-        .annotate(house_pl=_money('profit_loss'))
+        .annotate(house_pl=_money(F('bet_amount') - F('win_amount')))
     )
     # A member win is a house loss, so the winners are the most negative rows.
     ordered = sorted(rows, key=lambda r: r['house_pl'], reverse=not winners)
@@ -611,30 +546,6 @@ def _top_players(player_ids, start, end, *, winners: bool, limit: int = 5):
         out.append({
             'userId': row['user_id'],
             'player': names.get(row['user_id']) or f"#{row['user_id']}",
-            'amount': _q(abs(amount)),
-        })
-    return out
-
-
-def _top_markets(player_ids, start, end, *, winners: bool, limit: int = 5):
-    """Top markets by the HOUSE's result — "winning" is winning for the book."""
-    rows = (
-        SportBet.objects
-        .filter(user_id__in=player_ids, placed_at__range=(start, end),
-                status__in=SportBet.SETTLED_STATUSES)
-        .values('market_id', 'market__name', 'event__sport')
-        .annotate(house_pl=_money('profit_loss'))
-    )
-    ordered = sorted(rows, key=lambda r: r['house_pl'], reverse=winners)
-    out = []
-    for row in ordered[:limit]:
-        amount = Decimal(row['house_pl'])
-        if (winners and amount <= 0) or (not winners and amount >= 0):
-            continue
-        out.append({
-            'marketId': row['market_id'],
-            'sport': row['event__sport'],
-            'market': row['market__name'],
             'amount': _q(abs(amount)),
         })
     return out
@@ -709,129 +620,6 @@ def _attach_usernames(rows, fields):
             item[target] = value if source == 'count' else _q(value)
         out.append(item)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Sport analysis
-# ---------------------------------------------------------------------------
-
-def get_sport_analysis(agent: Agent) -> dict:
-    """Live book: every event with open bets under this agent, by sport.
-
-    Deliberately not date-filtered. This screen answers "what am I carrying
-    right now", and an open bet placed last week is still risk today.
-    """
-    player_ids = downline_player_ids(agent)
-    open_bets = SportBet.objects.filter(
-        user_id__in=player_ids, status=SportBet.Status.OPEN
-    )
-
-    event_rows = (
-        open_bets.values('event_id', 'event__name', 'event__sport',
-                         'event__start_time')
-        .annotate(
-            bets=Count('id'),
-            exposure=_money('exposure'),
-            amount=_money('stake'),
-            max_profit=_money('liability'),
-        )
-        .order_by('event__sport', 'event__start_time')
-    )
-
-    market_rows = (
-        open_bets.values('event_id', 'market_id', 'market__name',
-                         'market__market_type')
-        .annotate(
-            bets=Count('id'),
-            exposure=_money('exposure'),
-            max_profit=_money('liability'),
-        )
-        .order_by('market__name')
-    )
-
-    markets_by_event = {}
-    for row in market_rows:
-        markets_by_event.setdefault(row['event_id'], []).append({
-            'marketId': row['market_id'],
-            'market': row['market__name'],
-            'marketType': row['market__market_type'],
-            'bets': row['bets'],
-            # Exposure is what the book stands to lose, so it prints negative.
-            'exposure': _q(-Decimal(row['exposure'])),
-            'maxProfit': _q(row['max_profit']),
-        })
-
-    sports = {}
-    for row in event_rows:
-        sport = row['event__sport']
-        sports.setdefault(sport, []).append({
-            'eventId': row['event_id'],
-            'event': row['event__name'],
-            'startTime': row['event__start_time'],
-            'totalBets': row['bets'],
-            'exposure': _q(-Decimal(row['exposure'])),
-            'totalAmount': _q(row['amount']),
-            'maxProfit': _q(row['max_profit']),
-            'markets': markets_by_event.get(row['event_id'], []),
-        })
-
-    return {
-        'sports': [
-            {'sport': sport, 'count': len(events), 'events': events}
-            for sport, events in sorted(sports.items())
-        ],
-    }
-
-
-def get_event_book(agent: Agent, event_id: int) -> dict:
-    """Every open bet on one event, for the drill-down behind an event name."""
-    player_ids = downline_player_ids(agent)
-    event = SportEvent.objects.filter(id=event_id).first()
-    if not event:
-        raise ValueError('That event does not exist')
-
-    bets = (
-        SportBet.objects
-        .filter(user_id__in=player_ids, event_id=event_id)
-        .select_related('user', 'market')
-        .order_by('-placed_at')[:500]
-    )
-    return {
-        'event': {
-            'id': event.id,
-            'name': event.name,
-            'sport': event.sport,
-            'competition': event.competition,
-            'startTime': event.start_time,
-            'status': event.status,
-        },
-        'bets': [_serialize_bet(bet) for bet in bets],
-    }
-
-
-def _serialize_bet(bet: SportBet) -> dict:
-    return {
-        'id': bet.id,
-        'player': bet.user.username or f'#{bet.user_id}',
-        'userId': bet.user_id,
-        'event': bet.event.name if bet.event_id else None,
-        'market': bet.market.name if bet.market_id else None,
-        'marketType': bet.market.market_type if bet.market_id else None,
-        'selection': bet.selection_name,
-        'side': bet.side,
-        'odds': _q(bet.odds),
-        'runLine': _q(bet.run_line) if bet.run_line is not None else None,
-        'stake': _q(bet.stake),
-        'liability': _q(bet.liability),
-        'potentialWin': _q(bet.potential_win),
-        'exposure': _q(bet.exposure),
-        # Member view, matching every other number the panel shows a member.
-        'profitLoss': _q(-Decimal(bet.profit_loss or 0)),
-        'commission': _q(bet.commission),
-        'status': bet.status,
-        'placedAt': bet.placed_at,
-        'settledAt': bet.settled_at,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1055,20 +843,6 @@ def list_players(agent: Agent, *, player_id=None, username=None,
     row_ids = [row.id for row in rows]
 
     wallets = {w.user_id: w for w in Wallet.objects.filter(user_id__in=row_ids)}
-    # Current P&L is the member's unsettled position, which is what the panel
-    # shows next to their balance — settled money is already in the balance.
-    open_pl = {
-        row['user_id']: row['pl']
-        for row in SportBet.objects
-        .filter(user_id__in=row_ids, status__in=SportBet.SETTLED_STATUSES)
-        .values('user_id').annotate(pl=_money('profit_loss'))
-    }
-    exposures = {
-        row['user_id']: row['exposure']
-        for row in SportBet.objects
-        .filter(user_id__in=row_ids, status=SportBet.Status.OPEN)
-        .values('user_id').annotate(exposure=_money('exposure'))
-    }
     demo_ids = set(
         UserSetting.objects.filter(user_id__in=row_ids, is_demo=True)
         .values_list('user_id', flat=True)
@@ -1088,8 +862,10 @@ def list_players(agent: Agent, *, player_id=None, username=None,
                     if row.id in wallets else 0
                 ),
                 'balance': _q(wallets[row.id].main_balance if row.id in wallets else 0),
-                'currentPl': _q(-Decimal(open_pl.get(row.id) or 0)),
-                'exposure': _q(exposures.get(row.id) or 0),
+                'currentPl': 0.0,
+                'exposure': _q(
+                    wallets[row.id].exposure_balance if row.id in wallets else 0
+                ),
                 'type': 'Demo' if row.id in demo_ids else 'Live',
                 'status': row.account_status,
                 'createdAt': row.created_at,
@@ -1410,35 +1186,6 @@ def settle(agent: Agent, *, counterparty_type, counterparty_id, amount,
 # export can be produced from any of them without a per-report writer.
 # ---------------------------------------------------------------------------
 
-def _report_scope(agent: Agent, filters: dict):
-    """The bets any report may read: this agent's subtree, in the period."""
-    start, end = parse_range(filters.get('from'), filters.get('to'))
-    player_ids = downline_player_ids(agent)
-    qs = SportBet.objects.filter(
-        user_id__in=player_ids, placed_at__range=(start, end)
-    )
-
-    if filters.get('sport'):
-        qs = qs.filter(event__sport__iexact=filters['sport'])
-    if filters.get('marketType'):
-        qs = qs.filter(market__market_type=filters['marketType'])
-    if filters.get('event'):
-        qs = qs.filter(event__name__icontains=filters['event'])
-    if filters.get('agentName'):
-        # Names are resolved to ids first so the bet query stays a single
-        # indexed IN() rather than a join back onto agents.
-        matched = Agent.objects.filter(
-            Q(username__icontains=filters['agentName'])
-            | Q(name__icontains=filters['agentName']),
-            id__in=downline_ids(agent),
-        ).values_list('id', flat=True)
-        qs = qs.filter(agent_id__in=list(matched))
-    if filters.get('status'):
-        qs = qs.filter(status=filters['status'])
-
-    return qs, start, end
-
-
 def _credit_summary(agent: Agent, start, end) -> dict:
     """The strip above every report: what moved, and what is left."""
     moved = AgentTransfer.objects.filter(
@@ -1473,167 +1220,6 @@ def _grand_total(rows: list[dict], keys: list[str]) -> dict:
         )
         total[key] = int(running) if key in COUNT_COLUMNS else _q(running)
     return total
-
-
-PL_COLUMNS = ['totalBets', 'turnover', 'memberWin', 'memberComm', 'memberPl',
-              'agentWin', 'agentComm', 'agentPl', 'uplinePl']
-
-
-def pl_by_market(agent: Agent, filters: dict) -> dict:
-    """P&L grouped by event + market — the panel's default report."""
-    qs, start, end = _report_scope(agent, filters)
-    rows = (
-        qs.filter(status__in=SportBet.SETTLED_STATUSES)
-        .values('event_id', 'event__name', 'event__sport',
-                'market_id', 'market__name', 'market__market_type')
-        .annotate(
-            bets=Count('id'),
-            turnover=_money('stake'),
-            house_pl=_money('profit_loss'),
-            commission=_money('commission'),
-        )
-        .order_by('event__start_time', 'market__name')
-    )
-
-    out = []
-    for row in rows:
-        split = _split_pl(row['house_pl'], row['commission'], agent.partnership)
-        out.append({
-            'eventId': row['event_id'],
-            'event': row['event__name'],
-            'sport': row['event__sport'],
-            'marketId': row['market_id'],
-            'market': row['market__name'],
-            'marketType': row['market__market_type'],
-            'totalBets': row['bets'],
-            'turnover': _q(row['turnover']),
-            **split,
-        })
-
-    return {
-        'summary': _credit_summary(agent, start, end),
-        'rows': out,
-        'grandTotal': _grand_total(out, PL_COLUMNS),
-    }
-
-
-def pl_by_agent(agent: Agent, filters: dict) -> dict:
-    """The same numbers, grouped by the agent the bet was attributed to."""
-    qs, start, end = _report_scope(agent, filters)
-    rows = (
-        qs.filter(status__in=SportBet.SETTLED_STATUSES)
-        .values('agent_id')
-        .annotate(
-            bets=Count('id'),
-            turnover=_money('stake'),
-            house_pl=_money('profit_loss'),
-            commission=_money('commission'),
-        )
-        .order_by('-turnover')
-    )
-    rows = list(rows)
-    names = {
-        a.id: a for a in Agent.objects.filter(
-            id__in=[r['agent_id'] for r in rows if r['agent_id']]
-        )
-    }
-
-    out = []
-    for row in rows:
-        row_agent = names.get(row['agent_id'])
-        # Each row is split on the ROW agent's own partnership, not the
-        # viewer's: that is what makes this report a statement of what each
-        # downline account is owed rather than a re-slice of one number.
-        share = row_agent.partnership if row_agent else agent.partnership
-        split = _split_pl(row['house_pl'], row['commission'], share)
-        out.append({
-            'agentId': row['agent_id'],
-            'agent': row_agent.username if row_agent else 'Unattributed',
-            'agentName': row_agent.name if row_agent else '—',
-            'level': row_agent.level if row_agent else None,
-            'partnership': _q(share),
-            'totalBets': row['bets'],
-            'turnover': _q(row['turnover']),
-            **split,
-        })
-
-    return {
-        'summary': _credit_summary(agent, start, end),
-        'rows': out,
-        'grandTotal': _grand_total(out, PL_COLUMNS),
-    }
-
-
-def event_pl(agent: Agent, filters: dict) -> dict:
-    """P&L rolled up to the event, one row per fixture."""
-    qs, start, end = _report_scope(agent, filters)
-    rows = (
-        qs.filter(status__in=SportBet.SETTLED_STATUSES)
-        .values('event_id', 'event__name', 'event__sport', 'event__start_time')
-        .annotate(
-            bets=Count('id'),
-            players=Count('user_id', distinct=True),
-            turnover=_money('stake'),
-            house_pl=_money('profit_loss'),
-            commission=_money('commission'),
-        )
-        .order_by('-event__start_time')
-    )
-
-    out = []
-    for row in rows:
-        split = _split_pl(row['house_pl'], row['commission'], agent.partnership)
-        out.append({
-            'eventId': row['event_id'],
-            'event': row['event__name'],
-            'sport': row['event__sport'],
-            'startTime': row['event__start_time'],
-            'players': row['players'],
-            'totalBets': row['bets'],
-            'turnover': _q(row['turnover']),
-            **split,
-        })
-
-    return {
-        'summary': _credit_summary(agent, start, end),
-        'rows': out,
-        'grandTotal': _grand_total(out, PL_COLUMNS),
-    }
-
-
-def bet_list(agent: Agent, filters: dict, *, page: int = 0,
-             per_page: int = 50) -> dict:
-    """Every individual stake, newest first."""
-    qs, start, end = _report_scope(agent, filters)
-    if filters.get('player'):
-        qs = qs.filter(user__username__icontains=filters['player'])
-    if filters.get('side'):
-        qs = qs.filter(side=filters['side'])
-
-    total = qs.count()
-    rows = (
-        qs.select_related('user', 'event', 'market')
-        .order_by('-placed_at')[page * per_page:(page + 1) * per_page]
-    )
-    totals = qs.aggregate(
-        turnover=_money('stake'),
-        house_pl=_money('profit_loss'),
-        exposure=_money('exposure'),
-    )
-
-    return {
-        'summary': _credit_summary(agent, start, end),
-        'total': total,
-        'page': page,
-        'perPage': per_page,
-        'rows': [_serialize_bet(bet) for bet in rows],
-        'grandTotal': {
-            'totalBets': total,
-            'turnover': _q(totals['turnover']),
-            'memberPl': _q(-Decimal(totals['house_pl'])),
-            'exposure': _q(totals['exposure']),
-        },
-    }
 
 
 def transfer_statement(agent: Agent, filters: dict, *, page: int = 0,
@@ -1847,10 +1433,11 @@ def real_revenue(agent: Agent, filters: dict) -> dict:
         .values('user_id').annotate(total=_money('amount'))
     )
     sports = by_user(
-        SportBet.objects
-        .filter(user_id__in=all_player_ids, placed_at__range=(start, end),
-                status__in=SportBet.SETTLED_STATUSES)
-        .values('user_id').annotate(total=_money('profit_loss'))
+        GameRound.objects
+        .filter(user_id__in=all_player_ids, created_at__range=(start, end),
+                game__category__in=_sports_categories())
+        .values('user_id')
+        .annotate(total=_money(F('bet_amount') - F('win_amount')))
     )
     casino = by_user(
         GameRound.objects
@@ -1913,34 +1500,6 @@ REVENUE_COLUMNS = ['players', 'deposits', 'withdrawals', 'netCash',
 # ---------------------------------------------------------------------------
 
 REPORT_BUILDERS = {
-    'pl-market': (pl_by_market, [
-        ('sport', 'Sport'), ('event', 'Event'), ('market', 'Market'),
-        ('totalBets', 'Total Bets'), ('turnover', 'T/O'),
-        ('memberWin', 'Member Win'), ('memberComm', 'Member Comm'),
-        ('memberPl', 'Member P&L'), ('agentWin', 'Agent Win'),
-        ('agentComm', 'Agent Comm'), ('agentPl', 'Agent P&L'),
-        ('uplinePl', 'Upline P&L'),
-    ]),
-    'pl-agent': (pl_by_agent, [
-        ('agent', 'Agent'), ('agentName', 'Name'), ('level', 'Level'),
-        ('partnership', 'Partnership %'), ('totalBets', 'Total Bets'),
-        ('turnover', 'T/O'), ('memberWin', 'Member Win'),
-        ('memberComm', 'Member Comm'), ('memberPl', 'Member P&L'),
-        ('agentWin', 'Agent Win'), ('agentComm', 'Agent Comm'),
-        ('agentPl', 'Agent P&L'), ('uplinePl', 'Upline P&L'),
-    ]),
-    'event-pl': (event_pl, [
-        ('sport', 'Sport'), ('event', 'Event'), ('startTime', 'Start'),
-        ('players', 'Players'), ('totalBets', 'Total Bets'),
-        ('turnover', 'T/O'), ('memberPl', 'Member P&L'),
-        ('agentPl', 'Agent P&L'), ('uplinePl', 'Upline P&L'),
-    ]),
-    'bet-list': (bet_list, [
-        ('placedAt', 'Placed'), ('player', 'Player'), ('event', 'Event'),
-        ('market', 'Market'), ('selection', 'Selection'), ('side', 'Side'),
-        ('odds', 'Odds'), ('stake', 'Stake'), ('liability', 'Liability'),
-        ('profitLoss', 'P&L'), ('status', 'Status'),
-    ]),
     'transfer-statement': (transfer_statement, [
         ('date', 'Date'), ('counterparty', 'Account'),
         ('counterpartyType', 'Type'), ('direction', 'Direction'),
@@ -1973,7 +1532,7 @@ REPORT_BUILDERS = {
 # explicitly rather than probed with a TypeError guard, which would swallow a
 # real TypeError raised inside a builder and silently re-run it.
 PAGINATED_REPORTS = frozenset({
-    'bet-list', 'transfer-statement', 'settlement', 'transactions',
+    'transfer-statement', 'settlement', 'transactions',
 })
 
 # One page of a CSV export. High enough that no realistic period is truncated,
@@ -2062,7 +1621,6 @@ def get_program_settings() -> dict:
                 value = {}
         if isinstance(value, dict):
             merged.update(value)
-    merged['currency'] = BACKEND_CURRENCY
     return merged
 
 
@@ -2075,7 +1633,7 @@ def save_program_settings(values: dict) -> dict:
     current = get_program_settings()
     for key in DEFAULT_PROGRAM_SETTINGS:
         if key in values and values[key] is not None:
-            current[key] = BACKEND_CURRENCY if key == 'currency' else values[key]
+            current[key] = values[key]
     PlatformSetting.objects.update_or_create(
         setting_key=SETTINGS_KEY, defaults={'setting_value': current}
     )
@@ -2094,7 +1652,7 @@ def get_program_overview() -> dict:
         'defaultPartnership': _q(settings['default_partnership']),
         'defaultCommissionRate': _q(settings['default_commission_rate']),
         'defaultLevel': settings['default_level'],
-        'currency': present_currency(settings['currency']),
+        'currency': settings['currency'],
         'reviewHours': settings['review_hours'],
         # What an agent can open beneath them at the default level, so the page
         # can describe the hierarchy without hardcoding it.
@@ -2175,7 +1733,7 @@ def apply_as_agent(*, username, password, name, email, phone=None,
                 experience=(experience or '').strip()[:40] or None,
                 application_notes=(notes or '').strip() or None,
                 requested_parent_code=(parent_code or '').strip()[:20] or None,
-                currency=BACKEND_CURRENCY,
+                currency=settings['currency'],
                 applied_at=timezone.now(),
                 # The RESOLVED upline. Nothing is routed by it — every
                 # application goes to the one staff queue either way — but it

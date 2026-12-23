@@ -114,16 +114,12 @@ dollara/affiliate/
 | `/finance/payouts` | not yet built | Planned | Balance + payout requests |
 | `/reports` | not yet built | Planned | Custom date-range reports |
 | `/settings/profile` | not yet built | Planned | Company info, 2FA, password |
-| `/settings/api` | not yet built | Planned | API keypair + webhook config |
 | `/notifications` | not yet built | Planned | In-app activity feed |
-| `/support` | not yet built | Planned | Support ticket list + new ticket |
 
 | `/finance/payouts` | `src/app/(dashboard)/finance/payouts/page.js` | Built | Balance card, request modal, manage methods modal |
 | `/reports` | `src/app/(dashboard)/reports/page.js` | Built | Custom date-range reports + CSV export (client mock) |
 | `/settings/profile` | `src/app/(dashboard)/settings/profile/page.js` | Built | Company info, contact, password, 2FA toggle, notification prefs |
-| `/settings/api` | `src/app/(dashboard)/settings/api/page.js` | Built | API keypair UI, rotate/revoke controls, webhook config (mock) |
 | `/notifications` | `src/app/(dashboard)/notifications/page.js` | Built | In-app notifications feed with read/clear actions |
-| `/support` | `src/app/(dashboard)/support/page.js` | Built | Support ticket list + new-ticket form (mock) |
 
 ---
 
@@ -271,7 +267,7 @@ Today's work (automatic summary from local commits):
 
 Additional work (2026-08-05):
 
-- Implemented Reports page, API & Integration UI, Notifications feed, Profile/Settings, and Support pages (client-side mocks and UI components).
+- Implemented Reports, Notifications, and Profile/Settings pages.
 
 If you'd like, I can expand each item into a short summary with affected files and screenshots (if available).
 

@@ -21,13 +21,12 @@ import { usePathname } from 'next/navigation';
 import { ChevronLeft, ChevronRight, Plus, Wallet } from 'lucide-react';
 import { useAuthStore } from '@/store/auth';
 import { useBranding } from '@/hooks/useBranding';
-import { DEMO_ACCOUNT_ENABLED, useDemoLogin } from '@/hooks/useDemoLogin';
+import { useDemoLogin } from '@/hooks/useDemoLogin';
 import { ProfileMenu } from '@/components/ProfileMenu';
 import { NAV_GAME_LINKS } from '@/lib/gameRoutes';
 import { useAuthModal } from './authModalContext';
 import { isAccountRoute, HIDE_ON_MOBILE } from './accountRoutes';
 import { Theme5SearchBar, Theme5SearchButton } from './GameSearch';
-import { formatAmountNumber } from '@/lib/money';
 
 const NAV = [
   { label: 'Home', icon: '🏠', href: '/' },
@@ -40,8 +39,8 @@ const NAV = [
 
 export function Theme5BrandMark({ name, compact = false }) {
   const branding = useBranding();
-  const label = name || branding.product_name || 'CADIPLAY';
-  // First letter of each of the first two words: "Cadiplay" -> "C".
+  const label = name || branding.product_name || 'MAHAKAL WORLD';
+  // First letter of each of the first two words: "Mahakal World" -> "MW".
   const initials = label
     .split(/\s+/)
     .filter(Boolean)
@@ -249,7 +248,9 @@ export function Theme5TopBar() {
   const pathname = usePathname();
   const branding = useBranding();
   const { open } = useAuthModal();
-  const { tryDemo, demoLoading } = useDemoLogin({ redirectTo: '/' });
+  // Theme5 always offers demo play; demo accounts run on the separate demo
+  // game agency (GAME_DEMO_* on the API), so they never touch real money.
+  const { tryDemo, demoLoading } = useDemoLogin({ redirectTo: '/', enabled: true });
 
   const token = useAuthStore((s) => s.token);
   const wallet = useAuthStore((s) => s.wallet);
@@ -283,7 +284,10 @@ export function Theme5TopBar() {
                 <div className="flex items-center gap-2 rounded-full border border-black/10 bg-white py-1 pl-3 pr-1 shadow-sm">
                   <Wallet className="hidden h-4 w-4 shrink-0 text-[var(--t5-muted)] sm:block" />
                   <span className="whitespace-nowrap text-sm font-black tabular-nums text-[var(--t5-ink)]">
-                    USDT {formatAmountNumber(balance, { minimumFractionDigits: 2 })}
+                    ₹{Number(balance).toLocaleString('en-IN', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
                   </span>
                   <Link
                     href="/deposit"
@@ -298,16 +302,23 @@ export function Theme5TopBar() {
               </>
             ) : isHydrated ? (
               <>
-                {DEMO_ACCOUNT_ENABLED && (
-                  <button
-                    type="button"
-                    onClick={tryDemo}
-                    disabled={demoLoading}
-                    className="whitespace-nowrap rounded-lg border border-black/15 bg-white px-3 py-2 text-[0.65rem] font-black uppercase tracking-wide text-[#0f1b33] transition hover:border-[#1d4ed8] hover:text-[#1d4ed8] disabled:opacity-60 sm:px-5 sm:text-xs"
-                  >
-                    {demoLoading ? 'Starting…' : 'Play Demo'}
-                  </button>
-                )}
+                {/* Short "Demo" label on phones so three buttons fit beside
+                    the brand mark; full "Play Demo" from sm: up. */}
+                <button
+                  type="button"
+                  onClick={tryDemo}
+                  disabled={demoLoading}
+                  className="whitespace-nowrap rounded-lg border border-black/15 bg-white px-3 py-2 text-[0.65rem] font-black uppercase tracking-wide text-[#0f1b33] transition hover:border-[#1d4ed8] hover:text-[#1d4ed8] disabled:opacity-60 sm:px-5 sm:text-xs"
+                >
+                  {demoLoading ? (
+                    'Starting…'
+                  ) : (
+                    <>
+                      <span className="sm:hidden">Demo</span>
+                      <span className="hidden sm:inline">Play Demo</span>
+                    </>
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => open('register')}
@@ -324,9 +335,9 @@ export function Theme5TopBar() {
                 </button>
               </>
             ) : (
-              /* Reserves roughly the guest row's width (Sign Up / Log In, plus
-                 Play Demo when enabled) so the brand mark does not jump when auth hydrates. */
-              <span className="inline-block h-9 w-[13rem] max-w-[60vw]" aria-hidden />
+              /* Reserves roughly the guest row's width (Play Demo / Sign Up /
+                 Log In) so the brand mark does not jump when auth hydrates. */
+              <span className="inline-block h-9 w-[13rem] max-w-[60vw] sm:w-[20rem]" aria-hidden />
             )}
           </div>
         </div>

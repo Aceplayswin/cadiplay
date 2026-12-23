@@ -29,7 +29,7 @@ import { useGameCatalog } from '@/hooks/useGameCatalog';
 import { useBanners } from '@/hooks/useBanners';
 import { useFaqs } from '@/hooks/useFaqs';
 import { usePromotions } from '@/hooks/usePromotions';
-import BannerCarousel from '@/components/BannerCarousel';
+import HeroCarousel from '../components/HeroCarousel';
 import { useBranding } from '@/hooks/useBranding';
 import { useAuthStore } from '@/store/auth';
 import { NAV_GAME_LINKS, playPath, providerEntries, providerHref, PROVIDERS_HREF } from '@/lib/gameRoutes';
@@ -40,12 +40,12 @@ import { T5SectionBar, T5Card } from '../components/ui';
 const SLIDES = [
   {
     title: 'WELCOME BONUS 5%',
-    sub: 'On your first deposit — up to USDT 50',
+    sub: 'On your first deposit — up to ₹5,000',
     cta: 'Claim Now',
     bg: 'linear-gradient(120deg, #101c33 0%, #1b2a4d 45%, #3b2a12 100%)',
   },
   {
-    title: 'DEPOSIT BONUS USDT 1',
+    title: 'DEPOSIT BONUS ₹100',
     sub: 'Deposit now and get extra — no wagering',
     cta: 'Deposit',
     bg: 'linear-gradient(120deg, #16213f 0%, #24345c 45%, #4a2c1a 100%)',
@@ -132,7 +132,7 @@ const BONUSES = [
     icon: '💰',
     label: 'First Deposit',
     headline: '100% UP TO',
-    sub: 'USDT 200 bonus on first deposit',
+    sub: '₹20,000 bonus on first deposit',
     href: '/deposit',
   },
   {
@@ -306,12 +306,59 @@ function EliteOffers({ promotions }) {
 }
 
 /* ── game providers ── */
+// function GameProviders({ providers }) {
+  
+//   if (providers.length === 0) return null;
+
+//   return (
+//     <section className="mt-4">
+//       <T5SectionBar title="Game Providers" seeAllHref={PROVIDERS_HREF} seeAllLabel="View All" />
+//       <div className="mt-2 rounded-xl bg-white p-4 shadow-sm">
+//         <div className="flex gap-4 overflow-x-auto pb-1 scrollbar-hide">
+//           {providers.map(({ name, logoUrl }) => (
+//             <Link
+//               key={name}
+//               href={providerHref(name)}
+//               title={name}
+//               className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-full border border-black/[0.07] bg-white p-2 text-center shadow-sm transition hover:border-[#1d4ed8] hover:shadow-md"
+//             >
+//               {logoUrl ? (
+//                 // eslint-disable-next-line @next/next/no-img-element
+//                 <img
+//                   src={logoUrl}
+//                   alt={name}
+//                   loading="lazy"
+//                   className="h-full w-full object-contain"
+//                   // A dead logo URL must not leave an empty circle — drop the
+//                   // image and let the name show through instead.
+//                   onError={(e) => { e.currentTarget.style.display = 'none'; }}
+//                 />
+//               ) : (
+//                 <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
+//                   {name}
+//                 </span>
+//               )}
+//             </Link>
+//           ))}
+//         </div>
+//       </div>
+//     </section>
+//   );
+// }
+
+
+/* ── game providers ── */
 function GameProviders({ providers }) {
   if (providers.length === 0) return null;
 
   return (
     <section className="mt-4">
-      <T5SectionBar title="Game Providers" seeAllHref={PROVIDERS_HREF} seeAllLabel="View All" />
+      <T5SectionBar
+        title="Game Providers"
+        seeAllHref={PROVIDERS_HREF}
+        seeAllLabel="View All"
+      />
+
       <div className="mt-2 rounded-xl bg-white p-4 shadow-sm">
         <div className="flex gap-4 overflow-x-auto pb-1 scrollbar-hide">
           {providers.map(({ name, logoUrl }) => (
@@ -321,22 +368,7 @@ function GameProviders({ providers }) {
               title={name}
               className="grid h-20 w-20 shrink-0 place-items-center overflow-hidden rounded-full border border-black/[0.07] bg-white p-2 text-center shadow-sm transition hover:border-[#1d4ed8] hover:shadow-md"
             >
-              {logoUrl ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={logoUrl}
-                  alt={name}
-                  loading="lazy"
-                  className="h-full w-full object-contain"
-                  // A dead logo URL must not leave an empty circle — drop the
-                  // image and let the name show through instead.
-                  onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                />
-              ) : (
-                <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
-                  {name}
-                </span>
-              )}
+              <ProviderLogo name={name} logoUrl={logoUrl} />
             </Link>
           ))}
         </div>
@@ -344,6 +376,38 @@ function GameProviders({ providers }) {
     </section>
   );
 }
+
+function ProviderLogo({ name, logoUrl }) {
+  const localLogo = `/images/providers/${name.toLowerCase().replace(/\s+/g, '-')}.png`;
+
+  const [imageSource, setImageSource] = useState(logoUrl || localLogo);
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <span className="line-clamp-2 text-[0.6rem] font-black uppercase leading-tight tracking-wide text-[#0f1b33]">
+        {name}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={imageSource}
+      alt={name}
+      loading="lazy"
+      className="h-full w-full object-contain"
+      onError={() => {
+        if (imageSource !== localLogo) {
+          setImageSource(localLogo);
+        } else {
+          setFailed(true);
+        }
+      }}
+    />
+  );
+}
+
 
 /* ── why choose ── */
 const WHY = [
@@ -456,7 +520,7 @@ export default function Theme5Home() {
   const { promotions } = usePromotions();
   const token = useAuthStore((s) => s.token);
 
-  const name = branding.product_name || 'CADIPLAY';
+  const name = branding.product_name || 'MAHAKAL WORLD';
 
   const sports = sportsGames;
   const casino = casinoGames;
@@ -490,7 +554,7 @@ export default function Theme5Home() {
   return (
     <div>
       {banners.length > 0 ? (
-        <BannerCarousel banners={banners} className="rounded-xl" />
+        <HeroCarousel banners={banners} />
       ) : (
         <HeroFallback onCta={onCta} />
       )}

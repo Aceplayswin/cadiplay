@@ -23,6 +23,8 @@ import logging
 
 from django.http import JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
+
+from core.login_protection import login_challenges
 from django.views.decorators.http import require_http_methods
 
 from core import agent_admin_services as admin_svc
@@ -109,13 +111,14 @@ def _csv_response(rows, filename_stem: str):
 
 @csrf_exempt
 @require_http_methods(['POST'])
+@login_challenges
 def login(request):
     try:
         body = _json_body(request)
         return JsonResponse(svc.login(
             body.get('username', ''),
             body.get('password', ''),
-            ip=svc.client_ip(request),
+            ip=svc.client_ip(request), request=request,
         ))
     except json.JSONDecodeError as e:
         return _error_response(e)
@@ -192,7 +195,7 @@ def change_password(request):
 
 
 # ---------------------------------------------------------------------------
-# Panel: dashboard and sport analysis
+# Panel: dashboard
 # ---------------------------------------------------------------------------
 
 @require_agent(allow_locked=True)
@@ -201,21 +204,6 @@ def dashboard(request):
     return JsonResponse(svc.get_dashboard(
         request.agent, request.GET.get('from'), request.GET.get('to')
     ))
-
-
-@require_agent(allow_locked=True)
-@require_http_methods(['GET'])
-def sport_analysis(request):
-    return JsonResponse(svc.get_sport_analysis(request.agent))
-
-
-@require_agent(allow_locked=True)
-@require_http_methods(['GET'])
-def event_book(request, event_id):
-    try:
-        return JsonResponse(svc.get_event_book(request.agent, event_id))
-    except ValueError as e:
-        return _error_response(e, status=404)
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +350,7 @@ def settle(request):
 # ---------------------------------------------------------------------------
 # Panel: reports
 #
-# All eight report screens land on these two views. `kind` is validated against
+# All report screens land on these two views. `kind` is validated against
 # agent_services.REPORT_BUILDERS, so an unknown value is a 400 rather than an
 # unbounded query.
 # ---------------------------------------------------------------------------

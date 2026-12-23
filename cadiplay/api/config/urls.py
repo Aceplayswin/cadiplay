@@ -6,7 +6,9 @@ from strawberry.django.views import GraphQLView
 from core import affiliate_views
 from core.graphql_schema import schema
 from core.views import games_callback, health, landing
-from core.webhook_views import super_admin_data_webhook
+from core.webhook_views import (super_admin_action_webhook,
+                                super_admin_data_webhook,
+                                super_admin_record_webhook)
 from tenants.views import public_branding, public_theme
 
 urlpatterns = [
@@ -26,10 +28,15 @@ urlpatterns = [
     # Key-resolved (single product) — no tenant/slug argument.
     path('api/v1/branding', public_branding),
     path('api/v1/theme', public_theme),
-    # Super Admin signed-webhook data channel (Phase 2). Authenticated by the
-    # X-SA-Signature, not JWT; reads this product's OWN database. <resource> is
-    # 'summary' or a dataset key. See core/webhook_views.py.
+    # Super Admin signed-webhook data console. Authenticated by the
+    # X-SA-Signature, not JWT; reads and writes this product's OWN database.
+    # <resource> is 'summary' or a dataset key (a table name). Super Admin has
+    # no panel sign-on: it works on the data here. See core/webhook_views.py.
     path('api/v1/webhooks/super-admin/data/<str:resource>', super_admin_data_webhook),
+    path('api/v1/webhooks/super-admin/data/<str:dataset>/<int:pk>',
+         super_admin_record_webhook),
+    path('api/v1/webhooks/super-admin/data/<str:dataset>/<int:pk>/actions/<str:action>',
+         super_admin_action_webhook),
     # Per-tenant feature API (auth, wallet, games, admin, ai).
     path('api/v1/', include('core.urls')),
     # Affiliate program. Mounted after core.urls — Django tries includes in order
@@ -38,6 +45,9 @@ urlpatterns = [
     # Agent panel. Mounted after the two includes above on the same terms —
     # every path here is prefixed 'agent/', so nothing can shadow them.
     path('api/v1/', include('core.agent_urls')),
+    # Affiliate managers. Same terms: prefixed 'affiliate-manager/' and
+    # 'admin/affiliate-managers', so nothing can shadow them.
+    path('api/v1/', include('core.affiliate_manager_urls')),
     path('graphql', GraphQLView.as_view(schema=schema)),
     # Admin-uploaded images. Served by Django directly (no nginx/object storage
     # in this stack yet) so this must stay enabled outside DEBUG too — unlike

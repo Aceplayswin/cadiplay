@@ -6,7 +6,7 @@ looking at fraud signals. Split from the portal module along the trust
 boundary — nothing here is reachable with an affiliate token, and nothing in
 the portal module can change a rate or a status.
 
-Every state change writes an ``affiliate_audit_logs`` row naming the staff
+Every state change appends an ``affiliate_audit.log`` record naming the staff
 member, because these are decisions about other people's money.
 """
 
@@ -16,28 +16,34 @@ import logging
 from datetime import timedelta
 
 from django.db.models import Count, Q, Sum
+from django.db.models.functions import TruncDate
 from django.utils import timezone
 
-from core import affiliate_commission
-from core.affiliate_models import (Affiliate, AffiliateApiKey, AffiliateAuditLog,
+from core import affiliate_commission, file_log_store
+from core.affiliate_models import (Affiliate, AffiliateAuditLog,
                                    AffiliateClick, AffiliateCommissionLedger,
                                    AffiliateCommissionRun, AffiliateFraudFlag,
                                    AffiliateKycDocument, AffiliateLink,
                                    AffiliatePayout, AffiliatePayoutMethod,
-                                   AffiliateReferral, AffiliateSupportTicket)
-from core.affiliate_services import (ZERO, _attach_player_identity, _iso, audit,
-                                     f, get_program_settings, usd, money,
+                                   AffiliateReferral)
+from core.affiliate_plus import (adjustment_credit_aggregates, round_aggregates,
+                                 txn_aggregates)
+from core.affiliate_services import (ZERO, _attach_player_identity, _dt_range, _iso,
+                                     _range_bounds, audit,
+                                     f, get_program_settings, inr, money,
                                      notify, save_program_settings,
-                                     serialize_affiliate, serialize_api_key,
-                                     serialize_kyc_document,
+                                     serialize_affiliate, serialize_kyc_document,
                                      serialize_ledger_entry, serialize_payout,
                                      serialize_payout_method, serialize_referral,
                                      commission_rate_for, cpa_amount_for,
                                      override_rate_for)
 from core.models import User
+from core.services import hash_password
 from tenants.state import tenant_atomic
 
 logger = logging.getLogger('affiliate')
+
+MAX_PERFORMANCE_DAYS = 366
 
 
 def _window(qs, offset, limit):
@@ -112,6 +118,31 @@ def list_applications(*, status=None, limit=None, offset=0) -> dict:
     }
 
 
+def _apply_qualification_terms(affiliate, payload: dict) -> None:
+    """Store the three player-qualification terms. 0 still means inherit."""
+    if payload.get('minDeposit') is not None:
+        amount = money(payload['minDeposit'])
+        if amount < ZERO:
+            raise ValueError('Minimum deposit cannot be negative.')
+        affiliate.min_deposit = amount
+    if payload.get('minRedeposits') is not None:
+        try:
+            count = int(payload['minRedeposits'] or 0)
+        except (TypeError, ValueError):
+            raise ValueError('Deposit limit must be a whole number.')
+        if count < 0:
+            raise ValueError('Deposit limit cannot be negative.')
+        affiliate.min_redeposits = count
+    if payload.get('qualificationPeriodDays') is not None:
+        try:
+            days = int(payload['qualificationPeriodDays'] or 0)
+        except (TypeError, ValueError):
+            raise ValueError('Qualification period must be a whole number of days.')
+        if days < 0:
+            raise ValueError('Qualification period cannot be negative.')
+        affiliate.qualification_period_days = days
+
+
 def approve_application(affiliate_id: int, admin_id: int, payload: dict) -> dict:
     """Approve an application and set its commercial terms.
 
@@ -148,6 +179,7 @@ def approve_application(affiliate_id: int, admin_id: int, payload: dict) -> dict
             affiliate.tier_label = str(payload['tierLabel'])[:20]
         if payload.get('payoutThreshold') is not None:
             affiliate.payout_threshold = money(payload['payoutThreshold'])
+        _apply_qualification_terms(affiliate, payload)
         affiliate.approved_at = timezone.now()
         affiliate.approved_by = admin_id
         affiliate.rejection_reason = None
@@ -205,12 +237,15 @@ def request_application_info(affiliate_id: int, admin_id: int, message: str) -> 
 # Affiliate list and detail
 # ---------------------------------------------------------------------------
 
-def list_affiliates(*, status=None, tier=None, commission_type=None, q=None,
-                    limit=None, offset=0) -> dict:
-    qs = Affiliate.objects.select_related('parent').exclude(
+def _listed_affiliates(*, status=None, tier=None, commission_type=None, q=None,
+                       scope_ids=None):
+    """The affiliates the admin list shows (applications excluded), filtered."""
+    qs = Affiliate.objects.exclude(
         status__in=[Affiliate.Status.PENDING, Affiliate.Status.REJECTED,
                     Affiliate.Status.INFO_REQUESTED]
     )
+    if scope_ids is not None:
+        qs = qs.filter(id__in=scope_ids)
     if status and status != 'all':
         qs = qs.filter(status=status)
     if tier:
@@ -222,6 +257,41 @@ def list_affiliates(*, status=None, tier=None, commission_type=None, q=None,
             Q(name__icontains=q) | Q(email__icontains=q)
             | Q(company_name__icontains=q) | Q(code__icontains=q)
         )
+    return qs
+
+
+def list_affiliate_options(*, status=None, tier=None, commission_type=None, q=None,
+                           limit=None, offset=0) -> dict:
+    """The same affiliates as :func:`list_affiliates`, in the same order, with
+    only what a picker needs: no per-player money figures and no summary.
+
+    The console's affiliate dropdowns used to call the full list, which sums
+    the lifetime deposits, withdrawals and rounds of every referred player just
+    to show a name.
+    """
+    qs = _listed_affiliates(status=status, tier=tier,
+                            commission_type=commission_type, q=q)
+    rows = _window(
+        qs.order_by('-created_at').values('id', 'code', 'name', 'email', 'status'),
+        offset, limit,
+    )
+    return {
+        'records': list(rows),
+        'total': qs.count(),
+        'limit': limit,
+        'offset': offset,
+    }
+
+
+def list_affiliates(*, status=None, tier=None, commission_type=None, q=None,
+                    limit=None, offset=0, scope_ids=None) -> dict:
+    """``scope_ids`` limits the records to those ids, and an empty list means
+    none. ``summary`` always covers the whole programme, so a scoped caller must
+    not pass it on."""
+    qs = _listed_affiliates(
+        status=status, tier=tier, commission_type=commission_type, q=q,
+        scope_ids=scope_ids,
+    ).select_related('parent')
 
     total = qs.count()
     rows = list(_window(qs.order_by('-created_at'), offset, limit))
@@ -242,6 +312,29 @@ def list_affiliates(*, status=None, tier=None, commission_type=None, q=None,
         for r in AffiliateClick.objects.filter(affiliate_id__in=ids)
         .values('affiliate_id').annotate(clicks=Count('id'))
     } if ids else {}
+
+    # Lifetime completed withdrawals by the players each affiliate referred, the
+    # Bonus Money added to those players' wallets by hand (the Bonus column), and their
+    # settled stakes and winnings (the commission engine's NGR source).
+    withdrawal_totals = {}
+    bonus_totals = {}
+    stake_totals = {}
+    win_totals = {}
+    if ids:
+        player_owner = dict(
+            AffiliateReferral.objects.filter(affiliate_id__in=ids)
+            .values_list('user_id', 'affiliate_id')
+        )
+        for user_id, t in txn_aggregates(list(player_owner)).items():
+            owner = player_owner.get(user_id)
+            withdrawal_totals[owner] = withdrawal_totals.get(owner, ZERO) + t['withdrawals']
+        for user_id, amount in adjustment_credit_aggregates(list(player_owner)).items():
+            owner = player_owner.get(user_id)
+            bonus_totals[owner] = bonus_totals.get(owner, ZERO) + amount
+        for user_id, t in round_aggregates(list(player_owner)).items():
+            owner = player_owner.get(user_id)
+            stake_totals[owner] = stake_totals.get(owner, ZERO) + t['stake']
+            win_totals[owner] = win_totals.get(owner, ZERO) + t['win']
 
     settings = get_program_settings()
     records = []
@@ -272,6 +365,12 @@ def list_affiliates(*, status=None, tier=None, commission_type=None, q=None,
             'total_players': signups,
             'active_players': stats.get('active_players', 0),
             'total_deposits': f(stats.get('total_deposits') or 0),
+            'total_bonus': f(bonus_totals.get(affiliate.id, ZERO)),
+            'total_withdrawals': f(withdrawal_totals.get(affiliate.id, ZERO)),
+            'total_stake': f(stake_totals.get(affiliate.id, ZERO)),
+            # Stake minus winnings, the house's side: positive when players lost.
+            'total_win_loss': f(stake_totals.get(affiliate.id, ZERO)
+                                - win_totals.get(affiliate.id, ZERO)),
             'total_earnings': f(affiliate.total_commission),
             'pending_earnings': f(affiliate.pending_commission),
             'joined_at': _iso(affiliate.created_at),
@@ -304,6 +403,8 @@ def get_affiliate_detail(affiliate_id: int) -> dict:
     detail = serialize_affiliate(affiliate, settings)
     detail.update(_serialize_application(affiliate))
     detail['id'] = affiliate.id
+    detail.update(_settlement_fields(affiliate.id, settings))
+    detail['eligibility'] = commission_eligibility(affiliate, settings)
 
     referrals = AffiliateReferral.objects.filter(affiliate_id=affiliate.id)
     clicks = AffiliateClick.objects.filter(affiliate_id=affiliate.id).count()
@@ -315,21 +416,21 @@ def get_affiliate_detail(affiliate_id: int) -> dict:
     )
     signups = agg['signups'] or 0
     ftds = agg['ftds'] or 0
+    # Shown as "Bonus" beside deposits. See adjustment_credit_aggregates.
+    bonus = adjustment_credit_aggregates(list(referrals.values_list('user_id', flat=True)))
     detail['stats'] = {
         'clicks': clicks,
         'signups': signups,
         'ftds': ftds,
         'conversion_rate': round((ftds / clicks) * 100, 1) if clicks else 0.0,
         'total_deposits': f(agg['deposits'] or 0),
+        'total_bonus': f(sum(bonus.values(), ZERO)),
         'total_ngr': f(agg['ngr'] or 0),
         'total_earnings': f(affiliate.total_commission),
         'pending_earnings': f(affiliate.pending_commission),
         'approved_earnings': f(affiliate.approved_commission),
         'paid_earnings': f(affiliate.paid_commission),
         'links': AffiliateLink.objects.filter(affiliate_id=affiliate.id).count(),
-        'open_tickets': AffiliateSupportTicket.objects.filter(
-            affiliate_id=affiliate.id, status=AffiliateSupportTicket.Status.OPEN
-        ).count(),
     }
 
     # A list, not the singular object the mock console assumed: an affiliate can
@@ -347,7 +448,9 @@ def get_affiliate_detail(affiliate_id: int) -> dict:
 
     recent = list(referrals.order_by('-attributed_at')[:100])
     _attach_player_identity(recent)
-    detail['referred_users'] = [serialize_referral(r) for r in recent]
+    detail['referred_users'] = [
+        {**serialize_referral(r), 'bonus': f(bonus.get(r.user_id, ZERO))} for r in recent
+    ]
 
     ledger = AffiliateCommissionLedger.objects.filter(
         affiliate_id=affiliate.id).order_by('-period_start', '-id')[:100]
@@ -364,21 +467,281 @@ def get_affiliate_detail(affiliate_id: int) -> dict:
         affiliate_id=affiliate.id).order_by('-created_at')[:50]
     detail['payout_history'] = [serialize_payout(p) for p in payouts]
 
-    detail['api_keys'] = [
-        serialize_api_key(k)
-        for k in AffiliateApiKey.objects.filter(
-            affiliate_id=affiliate.id).order_by('-created_at')
-    ]
+    activity_rows = file_log_store.records(
+        file_log_store.AFFILIATE_AUDIT,
+        predicate=lambda row: row.get('affiliate_id') == affiliate.id,
+        newest_first=True,
+    )[:100]
     detail['activity_log'] = [
         {
-            'id': row.id, 'actor_type': row.actor_type, 'actor_label': row.actor_label,
-            'action': row.action, 'target': row.target, 'ip': row.ip_address,
-            'created_at': _iso(row.created_at),
+            'id': row.get('id'), 'actor_type': row.get('actor_type'),
+            'actor_label': row.get('actor_label'), 'action': row.get('action'),
+            'target': row.get('target'), 'ip': row.get('ip_address'),
+            'created_at': row.get('created_at'),
         }
-        for row in AffiliateAuditLog.objects.filter(
-            affiliate_id=affiliate.id).order_by('-created_at')[:100]
+        for row in activity_rows
     ]
     return detail
+
+
+def _count_by_day(queryset, column: str) -> dict:
+    return dict(
+        queryset.order_by().annotate(day=TruncDate(column))
+        .values_list('day').annotate(n=Count('id'))
+    )
+
+
+def affiliate_performance(affiliate_id: int, *, date_from=None, date_to=None, days=30) -> dict:
+    """One affiliate's results over a date range, with clicks and registrations
+    per day.
+
+    Days are IST days (settings.TIME_ZONE), the same as the affiliate portal's charts, so the
+    two agree. A range longer than MAX_PERFORMANCE_DAYS keeps its most recent days.
+    """
+    if not Affiliate.objects.filter(id=affiliate_id).exists():
+        raise ValueError('Affiliate not found')
+
+    days = max(1, min(days, MAX_PERFORMANCE_DAYS))
+    start, end = _range_bounds(date_from, date_to, default_days=days)
+    start = max(start, end - timedelta(days=MAX_PERFORMANCE_DAYS - 1))
+    begin, finish = _dt_range(start, end)
+
+    referrals = AffiliateReferral.objects.filter(affiliate_id=affiliate_id)
+    day_clicks = _count_by_day(
+        AffiliateClick.objects.filter(
+            affiliate_id=affiliate_id, created_at__gte=begin, created_at__lt=finish
+        ),
+        'created_at',
+    )
+    day_signups = _count_by_day(
+        referrals.filter(attributed_at__gte=begin, attributed_at__lt=finish), 'attributed_at'
+    )
+    clicks = sum(day_clicks.values())
+    ftds = referrals.filter(first_deposit_at__gte=begin, first_deposit_at__lt=finish).count()
+
+    user_ids = list(referrals.values_list('user_id', flat=True))
+    txns = txn_aggregates(user_ids, begin, finish)
+    bonus = adjustment_credit_aggregates(user_ids, begin, finish)
+    commission = AffiliateCommissionLedger.objects.filter(
+        affiliate_id=affiliate_id, period_start__gte=start, period_start__lte=end,
+    ).exclude(status=AffiliateCommissionLedger.Status.CLAWED_BACK).aggregate(
+        total=Sum('amount')
+    )['total']
+
+    return {
+        'from': start.isoformat(),
+        'to': end.isoformat(),
+        'totals': {
+            'clicks': clicks,
+            'signups': sum(day_signups.values()),
+            'ftds': ftds,
+            'conversion_rate': round((ftds / clicks) * 100, 1) if clicks else 0.0,
+            'deposits': f(sum((t['deposits'] for t in txns.values()), ZERO)),
+            'bonus': f(sum(bonus.values(), ZERO)),
+            'withdrawals': f(sum((t['withdrawals'] for t in txns.values()), ZERO)),
+            'commission': f(commission or 0),
+        },
+        'daily': [
+            {
+                'date': d.isoformat(),
+                'clicks': day_clicks.get(d, 0),
+                'signups': day_signups.get(d, 0),
+            }
+            for d in (end - timedelta(days=i) for i in range((end - start).days + 1))
+        ],
+    }
+
+
+def _settlement_fields(affiliate_id: int, settings: dict) -> dict:
+    """Settlement cycle for the Commission tab (stored in affiliate_extras)."""
+    from core import affiliate_plus as plus
+
+    cycle = plus.settlement_cycle_for(affiliate_id)
+    days = plus.settlement_days_for(affiliate_id)
+    return {
+        'settlement_cycle': cycle,
+        'settlement_days': days,
+        'settlement_options': [
+            {'value': key, 'label': (label if key != 'default'
+                                     else f"Programme default ({plus.settlement_info('default', settings)['label']})")}
+            for key, label in plus.SETTLEMENT_LABELS.items()
+        ],
+        'settlement_next_at': plus.settlement_info(cycle, settings, days)['next_at'],
+    }
+
+
+def commission_eligibility(affiliate: Affiliate, settings: dict) -> dict:
+    """Why this affiliate's commission is or isn't withdrawable yet.
+
+    Mirrors the gates the engine applies, in order: player qualification
+    (``run_for_day``), the settlement hold and fraud gate (``auto_approve``),
+    then the payout threshold and method (``request_payout``). Read-only.
+    """
+    from core import affiliate_plus as plus
+    from core.affiliate_services import (min_deposit_for, min_redeposits_for,
+                                         payout_threshold_for,
+                                         qualification_deadline,
+                                         qualification_required)
+
+    L = AffiliateCommissionLedger
+    today = timezone.localtime(timezone.now()).date()
+    now = timezone.now()
+    hold = int(settings.get('auto_approve_days') or 0)
+    cycle = plus.settlement_cycle_for(affiliate.id)
+    next_at = plus.settlement_info(cycle, settings, plus.settlement_days_for(affiliate.id))['next_at']
+
+    # --- Players -----------------------------------------------------------
+    gated = qualification_required(affiliate, settings)
+    min_dep = min_deposit_for(affiliate, settings)
+    limit = min_redeposits_for(affiliate, settings)
+    referrals = list(AffiliateReferral.objects.filter(affiliate_id=affiliate.id))
+    qualified = [r for r in referrals if not gated or r.qualified_at]
+    # A player can no longer qualify once their window has closed, or once
+    # they have used up the deposit limit without reaching the amount.
+    in_progress, expired = [], 0
+    for r in referrals:
+        if r in qualified:
+            continue
+        deadline = qualification_deadline(r, affiliate, settings)
+        used_up = limit > 0 and int(r.deposit_count or 0) >= limit
+        if used_up or (deadline and deadline < now):
+            expired += 1
+            continue
+        in_progress.append((r, deadline))
+    in_progress.sort(key=lambda x: (-(money(x[0].lifetime_deposits)), x[0].id))
+    shown = in_progress[:10]
+    _attach_player_identity([r for r, _ in shown])
+    progress = [{
+        'player_ref': (getattr(r, '_full_name', '') or getattr(r, '_username', '')
+                       or f'P-{r.user_id:05d}'),
+        'deposits': f(r.lifetime_deposits),
+        'deposits_needed': f(max(min_dep - money(r.lifetime_deposits), ZERO)),
+        'deposit_count': int(r.deposit_count or 0),
+        'deposits_left': max(limit - int(r.deposit_count or 0), 0) if limit else None,
+        'deadline': _iso(d) if d else None,
+        'days_left': max((d - now).days, 0) if d else None,
+        'hours_left': max(int((d - now).total_seconds() // 3600), 0) if d else None,
+    } for r, d in shown]
+
+    # --- Ledger ------------------------------------------------------------
+    flagged_refs = set(AffiliateFraudFlag.objects.filter(
+        affiliate_id=affiliate.id, status=AffiliateFraudFlag.Status.OPEN,
+        referral_id__isnull=False).values_list('referral_id', flat=True))
+    affiliate_flagged = AffiliateFraudFlag.objects.filter(
+        affiliate_id=affiliate.id, status=AffiliateFraudFlag.Status.OPEN,
+        risk_level__in=[AffiliateFraudFlag.RiskLevel.HIGH,
+                        AffiliateFraudFlag.RiskLevel.CRITICAL]).exists()
+
+    waiting, overdue, blocked = ZERO, ZERO, ZERO
+    schedule = {}
+    for e in L.objects.filter(affiliate_id=affiliate.id, status=L.Status.PENDING):
+        amount = money(e.amount)
+        if affiliate_flagged or (e.referral_id and e.referral_id in flagged_refs):
+            blocked += amount
+            continue
+        if cycle == 'default':
+            release = e.period_end + timedelta(days=hold) if hold > 0 else None
+        elif cycle == 'manual' or not next_at:
+            release = None
+        else:
+            release = next_at  # next settlement run (ISO string)
+        if release is None:
+            schedule.setdefault('manual', ZERO)
+            schedule['manual'] += amount
+            waiting += amount
+            continue
+        release_iso = release if isinstance(release, str) else release.isoformat()
+        if release_iso <= today.isoformat():
+            overdue += amount  # due now; approved at the next daily run
+        else:
+            waiting += amount
+            schedule[release_iso] = schedule.get(release_iso, ZERO) + amount
+
+    available = money(L.objects.filter(
+        affiliate_id=affiliate.id, status=L.Status.APPROVED, payout_id__isnull=True,
+    ).aggregate(t=Sum('amount'))['t'] or 0)
+    paid = money(L.objects.filter(affiliate_id=affiliate.id, status=L.Status.PAID)
+                 .aggregate(t=Sum('amount'))['t'] or 0)
+    earned = waiting + overdue + blocked + available + paid
+    threshold = payout_threshold_for(affiliate, settings)
+    has_method = AffiliatePayoutMethod.objects.filter(affiliate_id=affiliate.id).exists()
+    open_payout = AffiliatePayout.objects.filter(
+        affiliate_id=affiliate.id,
+        status__in=[AffiliatePayout.Status.REQUESTED, AffiliatePayout.Status.APPROVED],
+    ).exists()
+    active = affiliate.status == Affiliate.Status.APPROVED and affiliate.is_active
+
+    def qual_text():
+        if not gated:
+            return 'No qualification rule — every player counts.'
+        return (f'{len(qualified)} of {len(referrals)} players qualified'
+                f' · {len(in_progress)} in progress · {expired} can no longer qualify')
+
+    checks = [
+        {'key': 'active', 'label': 'Account approved and active', 'ok': active,
+         'detail': 'Commission only runs for approved, active affiliates.'
+                   if not active else 'Commission runs daily for this affiliate.'},
+        {'key': 'players', 'label': 'Players qualified', 'ok': len(qualified) > 0,
+         'detail': qual_text()},
+        {'key': 'earned', 'label': 'Commission earned', 'ok': earned > 0,
+         'detail': f'{inr(earned)} earned in total.' if earned > 0
+                   else 'No commission has been calculated yet.'},
+        {'key': 'fraud', 'label': 'No open fraud flags', 'ok': blocked == 0 and not affiliate_flagged,
+         'detail': (
+             f'Open high-risk flag on this affiliate — all pending commission'
+             f'{f" ({inr(blocked)})" if blocked else ""} is held until it is cleared in Fraud/Audit.'
+             if affiliate_flagged else
+             f'{inr(blocked)} held until the player flags are cleared in Fraud/Audit.'
+             if blocked > 0 else 'Nothing is held for review.')},
+        {'key': 'hold', 'label': 'Settlement period passed', 'ok': available + paid > 0 or overdue > 0,
+         'detail': (
+             'Nothing to settle yet.' if earned == 0 else
+             ' '.join(filter(None, [
+                 f'{inr(available + paid)} has cleared.' if available + paid else '',
+                 f'{inr(overdue)} is due and is approved at the next daily run.' if overdue else '',
+                 f'{inr(waiting)} still inside the settlement period.' if waiting else '',
+             ])))},
+        {'key': 'threshold', 'label': f'Payout threshold reached ({inr(threshold)})',
+         'ok': available >= threshold and available > 0,
+         'detail': (f'{inr(available)} available — {inr(max(threshold - available, ZERO))} short.'
+                    if available < threshold else f'{inr(available)} available to withdraw.')},
+        {'key': 'method', 'label': 'Payout method registered', 'ok': has_method,
+         'detail': 'The affiliate must add a payout method.' if not has_method
+                   else ('A payout is already in progress.' if open_payout else 'Ready.')},
+    ]
+
+    if not active:
+        verdict, headline = 'blocked', 'Not eligible — account is not active'
+    elif available >= threshold and available > 0 and has_method:
+        verdict, headline = 'eligible', f'Eligible — {inr(available)} can be withdrawn now'
+    elif earned == 0:
+        verdict, headline = 'not_yet', ('Not eligible yet — no player has qualified'
+                                        if gated and not qualified
+                                        else 'Not eligible yet — no commission earned')
+    else:
+        verdict = 'pending'
+        headline = f'Not eligible yet — {inr(waiting + overdue + blocked)} pending'
+
+    return {
+        'verdict': verdict,
+        'headline': headline,
+        'checks': checks,
+        'amounts': {
+            'earned': f(earned), 'waiting': f(waiting), 'due_now': f(overdue),
+            'blocked': f(blocked), 'available': f(available), 'paid': f(paid),
+            'threshold': f(threshold),
+            'short_of_threshold': f(max(threshold - available, ZERO)),
+        },
+        'release_schedule': [
+            {'date': None if k == 'manual' else k, 'amount': f(v)}
+            for k, v in sorted(schedule.items(), key=lambda kv: (kv[0] == 'manual', kv[0]))
+        ][:8],
+        'players': {
+            'total': len(referrals), 'qualified': len(qualified),
+            'in_progress': len(in_progress), 'expired': expired, 'gated': gated,
+            'deposit_limit': limit, 'progress': progress,
+        },
+    }
 
 
 def _would_create_cycle(affiliate_id: int, new_parent_id: int) -> bool:
@@ -412,6 +775,9 @@ def update_affiliate(affiliate_id: int, admin_id: int, payload: dict) -> dict:
         'override_rate': f(affiliate.override_rate),
         'parent_affiliate_id': affiliate.parent_id,
         'tier_label': affiliate.tier_label,
+        'min_deposit': f(affiliate.min_deposit),
+        'min_redeposits': affiliate.min_redeposits,
+        'qualification_period_days': affiliate.qualification_period_days,
     }
 
     if payload.get('commissionType'):
@@ -436,6 +802,33 @@ def update_affiliate(affiliate_id: int, admin_id: int, payload: dict) -> dict:
         affiliate.tier_label = str(payload['tierLabel'])[:20]
     if payload.get('payoutThreshold') is not None:
         affiliate.payout_threshold = money(payload['payoutThreshold'])
+    _apply_qualification_terms(affiliate, payload)
+
+    # Saved first: it lives in affiliate_extras, and if that table is missing
+    # the whole update is refused before any term changes.
+    settlement_before = None
+    if payload.get('settlementCycle'):
+        from core import affiliate_plus as plus
+
+        cycle = payload['settlementCycle']
+        if cycle not in plus.SETTLEMENT_LABELS:
+            raise ValueError('Choose a valid settlement cycle.')
+        days = []
+        if cycle == 'custom':
+            days = plus.parse_settlement_days(payload.get('settlementDays'))
+            if not days:
+                raise ValueError('Pick at least one settlement date for a custom cycle.')
+            if len(days) > plus.MAX_CUSTOM_DAYS:
+                raise ValueError(f'Pick at most {plus.MAX_CUSTOM_DAYS} settlement dates.')
+        settlement_before = plus.settlement_cycle_for(affiliate.id)
+        days_before = plus.settlement_days_for(affiliate.id)
+        if cycle != settlement_before or days != days_before:
+            plus.save_extra(affiliate.id, settlement_cycle=cycle,
+                            settlement_days=','.join(str(d) for d in days) or None)
+            before['settlement_cycle'] = settlement_before
+            before['settlement_days'] = days_before
+            notify(affiliate.id, 'deal', 'Settlement cycle updated',
+                   plus.settlement_info(cycle, days=days)['description'])
 
     if 'parentAffiliateId' in payload:
         new_parent_id = payload['parentAffiliateId'] or None
@@ -487,6 +880,28 @@ def set_affiliate_status(affiliate_id: int, admin_id: int, status: str) -> dict:
     return {'id': affiliate.id, 'status': affiliate.status}
 
 
+def reset_password(affiliate_id: int, admin_id: int, password: str) -> dict:
+    """Set a new password for an affiliate from the staff console.
+
+    Same length rule as the portal's own change-password path so an admin
+    cannot create a password the affiliate could never have chosen themselves.
+    """
+    affiliate = Affiliate.objects.filter(id=affiliate_id).first()
+    if not affiliate:
+        raise ValueError('Affiliate not found')
+    if not password or len(password) < 8:
+        raise ValueError('Password must be at least 8 characters')
+
+    affiliate.password_hash = hash_password(password)
+    affiliate.save(update_fields=['password_hash', 'updated_at'])
+
+    _staff_audit(affiliate.id, admin_id, 'affiliate.password_reset',
+                 target=f'affiliate:{affiliate.code}')
+    notify(affiliate.id, 'account', 'Password updated',
+           'Your affiliate password was reset by support. Use the new password to sign in.')
+    return {'id': affiliate.id, 'ok': True}
+
+
 def delete_affiliate(affiliate_id: int, admin_id: int) -> dict:
     """Remove an affiliate.
 
@@ -505,7 +920,7 @@ def delete_affiliate(affiliate_id: int, admin_id: int) -> dict:
     ).aggregate(total=Sum('amount'))['total'] or ZERO
     if outstanding > ZERO:
         raise ValueError(
-            f'This affiliate still has {usd(outstanding)} of unpaid commission. '
+            f'This affiliate still has {inr(outstanding)} of unpaid commission. '
             'Pay it out or claw it back before deleting.'
         )
     if Affiliate.objects.filter(parent_id=affiliate.id).exists():
@@ -555,24 +970,41 @@ def review_kyc_document(affiliate_id: int, doc_id: int, admin_id: int, *, status
     return serialize_kyc_document(doc)
 
 
-def revoke_affiliate_key(affiliate_id: int, key_id: int, admin_id: int) -> dict:
-    key = AffiliateApiKey.objects.filter(id=key_id, affiliate_id=affiliate_id).first()
-    if not key:
-        raise ValueError('Key not found')
-    key.status = AffiliateApiKey.Status.REVOKED
-    key.revoked_at = timezone.now()
-    key.grace_until = None
-    key.save(update_fields=['status', 'revoked_at', 'grace_until'])
-    _staff_audit(affiliate_id, admin_id, 'api_key.revoked_by_staff',
-                 target=f'key:{key.key_id}')
-    notify(affiliate_id, 'key-rotation', 'API key revoked',
-           f'Key {key.key_id} was revoked by the platform team.')
-    return serialize_api_key(key)
+
+# The payout method fields staff need to send the money, in display order.
+# Keys are the ones the portal's method form writes, with older spellings after.
+_METHOD_FIELDS = {
+    'bank': (
+        ('Account holder', ('accountName', 'account_name')),
+        ('Bank', ('bankName', 'bank_name')),
+        ('Account number', ('accountNumber', 'account_number')),
+        ('IFSC / SWIFT', ('ifsc', 'ifscCode', 'swift')),
+    ),
+    'upi': (('UPI ID', ('upiId', 'upi_id')),),
+    'crypto': (
+        ('Network', ('network',)),
+        ('Wallet address', ('address', 'cryptoAddress')),
+    ),
+}
 
 
-# ---------------------------------------------------------------------------
-# Payout approvals
-# ---------------------------------------------------------------------------
+def _payout_account(method: AffiliatePayoutMethod | None) -> dict | None:
+    """The full account a payout goes to, for the console only. The payout
+    itself keeps just a masked snapshot, so this reads the method on file."""
+    if method is None:
+        return None
+    details = method.details or {}
+    fields = []
+    for label, keys in _METHOD_FIELDS.get(method.method_type, ()):
+        value = next((str(details[k]).strip() for k in keys if details.get(k)), '')
+        if value:
+            fields.append({'label': label, 'value': value})
+    return {
+        'method_type': method.method_type,
+        'label': method.label or method.get_method_type_display(),
+        'fields': fields,
+    }
+
 
 def list_payout_requests(*, status=None, limit=None, offset=0) -> dict:
     qs = AffiliatePayout.objects.select_related('affiliate')
@@ -584,11 +1016,19 @@ def list_payout_requests(*, status=None, limit=None, offset=0) -> dict:
         AffiliateCommissionLedger.objects.filter(payout_id__in=[p.id for p in rows])
         .values('payout_id').annotate(n=Count('id')).values_list('payout_id', 'n')
     ) if rows else {}
+    methods = {
+        m.id: m for m in AffiliatePayoutMethod.objects.filter(
+            id__in={p.method_id for p in rows if p.method_id})
+    } if rows else {}
 
     records = []
     for payout in rows:
         row = serialize_payout(payout, entry_counts.get(payout.id, 0))
+        method = methods.get(payout.method_id)
         row.update({
+            # None when the affiliate has since deleted the method.
+            'account': _payout_account(
+                method if method and method.affiliate_id == payout.affiliate_id else None),
             'affiliate_id': payout.affiliate_id,
             'affiliate_name': payout.affiliate.name,
             'affiliate_code': payout.affiliate.code,
@@ -611,7 +1051,7 @@ def list_payout_requests(*, status=None, limit=None, offset=0) -> dict:
             'paid_this_month': f(
                 AffiliatePayout.objects.filter(
                     status=AffiliatePayout.Status.PAID,
-                    processed_at__gte=timezone.now().replace(
+                    processed_at__gte=timezone.localtime().replace(
                         day=1, hour=0, minute=0, second=0, microsecond=0),
                 ).aggregate(total=Sum('amount'))['total'] or 0
             ),
@@ -635,7 +1075,7 @@ def approve_payout(payout_id: int, admin_id: int) -> dict:
     _staff_audit(payout.affiliate_id, admin_id, 'payout.approved',
                  target=f'payout:{payout.id}', after={'amount': f(payout.amount)})
     notify(payout.affiliate_id, 'payout', 'Payout approved',
-           f'Your payout of {usd(payout.amount)} has been approved and is being sent.')
+           f'Your payout of {inr(payout.amount)} has been approved and is being sent.')
     return serialize_payout(payout)
 
 
@@ -676,7 +1116,7 @@ def mark_payout_paid(payout_id: int, admin_id: int, reference: str) -> dict:
                  target=f'payout:{payout.id}',
                  after={'amount': f(payout.amount), 'reference': reference})
     notify(payout.affiliate_id, 'payout', 'Payout sent',
-           f'{usd(payout.amount)} has been sent. Reference: {reference}.')
+           f'{inr(payout.amount)} has been sent. Reference: {reference}.')
     return serialize_payout(payout)
 
 
@@ -765,6 +1205,8 @@ def approve_ledger_entry(entry_id: int, admin_id: int) -> dict:
     return serialize_ledger_entry(entry)
 
 
+
+
 def clawback_ledger_entry(entry_id: int, admin_id: int, reason: str) -> dict:
     """Reverse commission that should not have been earned.
 
@@ -811,7 +1253,7 @@ def clawback_ledger_entry(entry_id: int, admin_id: int, reason: str) -> dict:
                  target=f'entry:{entry.id}',
                  after={'amount': f(entry.amount), 'reason': reason})
     notify(entry.affiliate_id, 'commission', 'Commission reversed',
-           f'{usd(entry.amount)} was reversed. Reason: {reason}')
+           f'{inr(entry.amount)} was reversed. Reason: {reason}')
     return serialize_ledger_entry(entry)
 
 
@@ -881,31 +1323,38 @@ def resolve_fraud_flag(flag_id: int, admin_id: int, *, status, note=None) -> dic
 
 def list_audit_log(*, affiliate_id=None, date_from=None, date_to=None,
                    limit=None, offset=0) -> dict:
-    qs = AffiliateAuditLog.objects.select_related('affiliate')
-    if affiliate_id:
-        qs = qs.filter(affiliate_id=affiliate_id)
-    if date_from:
-        qs = qs.filter(created_at__gte=date_from)
-    if date_to:
-        qs = qs.filter(created_at__lte=date_to)
-    total = qs.count()
+    if affiliate_id not in (None, ''):
+        affiliate_id = int(affiliate_id)
+    rows = file_log_store.records(
+        file_log_store.AFFILIATE_AUDIT,
+        predicate=lambda row: (
+            (not affiliate_id or row.get('affiliate_id') == affiliate_id)
+            and file_log_store.in_range(row, date_from, date_to)
+        ),
+        newest_first=True,
+    )
+    total = len(rows)
+    selected = file_log_store.window(rows, offset, limit)
+    names = dict(Affiliate.objects.filter(
+        id__in={row.get('affiliate_id') for row in selected if row.get('affiliate_id')}
+    ).values_list('id', 'name'))
     return {
         'records': [
             {
-                'id': row.id,
-                'affiliate_id': row.affiliate_id,
-                'affiliate_name': row.affiliate.name if row.affiliate else None,
-                'actor_type': row.actor_type,
-                'actor_id': row.actor_id,
-                'actor_label': row.actor_label,
-                'action': row.action,
-                'target': row.target,
-                'before_value': row.before_value,
-                'after_value': row.after_value,
-                'ip': row.ip_address,
-                'created_at': _iso(row.created_at),
+                'id': row.get('id'),
+                'affiliate_id': row.get('affiliate_id'),
+                'affiliate_name': names.get(row.get('affiliate_id')),
+                'actor_type': row.get('actor_type'),
+                'actor_id': row.get('actor_id'),
+                'actor_label': row.get('actor_label'),
+                'action': row.get('action'),
+                'target': row.get('target'),
+                'before_value': row.get('before_value'),
+                'after_value': row.get('after_value'),
+                'ip': row.get('ip_address'),
+                'created_at': row.get('created_at'),
             }
-            for row in _window(qs.order_by('-created_at'), offset, limit)
+            for row in selected
         ],
         'total': total,
         'limit': limit,

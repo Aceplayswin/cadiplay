@@ -2,10 +2,10 @@
 
 import ReportShell from '../../_components/ReportShell';
 import SimpleTable from '../../_components/SimpleTable';
-import { fmtDateTime, label, money, signClass } from '../../../../lib/format';
+import { fmtDateTimeIst, label, money, signClass } from '../../../../lib/format';
 
 const COLUMNS = [
-  { key: 'date', label: 'Date', render: (row) => fmtDateTime(row.date) },
+  { key: 'date', label: 'Date', render: (row) => fmtDateTimeIst(row.date) },
   { key: 'counterparty', label: 'Account', render: (row) => row.counterparty },
   { key: 'counterpartyType', label: 'Type', render: (row) => label(row.counterpartyType) },
   {
@@ -62,7 +62,7 @@ export default function TransferStatementPage() {
           noun="transfer"
           footer={
             <>
-              <td colSpan={4}>
+              <td colSpan={5}>
                 Grand Total — down {money(data?.grandTotal?.balanceDown)}, up{' '}
                 {money(data?.grandTotal?.balanceUp)}
               </td>

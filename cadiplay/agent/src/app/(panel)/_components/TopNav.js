@@ -6,7 +6,6 @@ import { usePathname } from 'next/navigation';
 import {
   ChevronDown,
   ChevronRight,
-  Dice5,
   FileText,
   KeyRound,
   LayoutGrid,
@@ -21,20 +20,15 @@ import { money } from '../../../lib/format';
 
 const NAV = [
   { label: 'Home', href: '/dashboard', icon: LayoutGrid },
-  { label: 'Sport Analysis', href: '/sport-analysis', icon: Dice5 },
   { label: 'Clients', href: '/clients', icon: Users },
   { label: 'Players', href: '/players', icon: User },
 ];
 
 // Order matches the panel's own Reports menu.
 const REPORTS = [
-  { label: 'P&L Report by Market', href: '/reports/pl-market' },
-  { label: 'P&L Report by Agent', href: '/reports/pl-agent' },
-  { label: 'Bet List', href: '/reports/bet-list' },
   { label: 'Transfer Statement', href: '/reports/transfer-statement' },
   { label: 'Settlement Report', href: '/reports/settlement' },
   { label: 'Transactions Report', href: '/reports/transactions' },
-  { label: 'Event P&L report', href: '/reports/event-pl' },
   { label: 'Real Revenue Report', href: '/reports/real-revenue' },
 ];
 

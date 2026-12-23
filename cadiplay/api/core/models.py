@@ -1,6 +1,26 @@
 from django.db import models
 
 
+class LoginAttempt(models.Model):
+    account_key = models.CharField(max_length=64, primary_key=True)
+    failures = models.PositiveIntegerField(default=0)
+    blocked_until = models.DateTimeField(null=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        db_table = 'login_attempts'
+
+
+class LoginAlert(models.Model):
+    realm = models.CharField(max_length=32)
+    account_id = models.BigIntegerField(null=True)
+    ip_address = models.GenericIPAddressField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'login_alerts'
+
+
 class User(models.Model):
     class Role(models.TextChoices):
         USER = 'user', 'User'
@@ -13,13 +33,15 @@ class User(models.Model):
         BLOCKED = 'blocked', 'Blocked'
 
     id = models.BigAutoField(primary_key=True)
-    username = models.CharField(max_length=50, unique=True, null=True, blank=True)
+    # Login identity. Console accounts store an email here, so the column is
+    # wider than a short handle. Players still sign in with a phone number.
+    username = models.CharField(max_length=255, unique=True, null=True, blank=True)
     country_code = models.CharField(max_length=2, null=True, blank=True)
     phone = models.CharField(max_length=20, unique=True, null=True, blank=True)
     password_hash = models.CharField(max_length=255, null=True, blank=True)
     full_name = models.CharField(max_length=100, null=True, blank=True)
     state = models.CharField(max_length=60, null=True, blank=True)
-    # IP captured at registration; the last-seen IP comes from login_history.
+    # IP captured at registration; the last-seen IP comes from login_history.log.
     signup_ip = models.CharField(max_length=45, null=True, blank=True)
     # NULL for self-registration, else the staff account that created the player.
     created_by = models.BigIntegerField(null=True, blank=True)
@@ -33,9 +55,9 @@ class User(models.Model):
     last_login_at = models.DateTimeField(null=True, blank=True)
     # Id of the most recently issued login token. Every login overwrites this,
     # so a token from an earlier device stops verifying (see
-    # core/middleware.py:require_auth) — only one device stays signed in at a
-    # time per player account. Admin logins don't touch it, so admins can be
-    # signed in on several devices at once.
+    # core/middleware.py): only one device stays signed in at a time per
+    # account, player or admin. An admin's also changes when their password
+    # does, and is cleared when someone else changes it.
     active_session_id = models.CharField(max_length=64, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -81,7 +103,7 @@ class UserSetting(models.Model):
     demo_expires_at = models.DateTimeField(null=True, blank=True)
     website_language = models.CharField(max_length=10, default='en')
     communication_language = models.CharField(max_length=10, default='en')
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     registration_path = models.CharField(
         max_length=10, choices=RegistrationPath.choices, default=RegistrationPath.DIRECT
     )
@@ -115,7 +137,7 @@ class Wallet(models.Model):
     # cleared by net gameplay before the user can withdraw. Updated by game
     # callback settlement; see core/game_services.py.
     wagering_balance = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -144,7 +166,7 @@ class Transaction(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, db_column='user_id')
     type = models.CharField(max_length=20, choices=TxType.choices)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     payment_method = models.CharField(max_length=50, null=True, blank=True)
     # The PSP that handled the payment, its own id for it, and any decline text.
@@ -161,6 +183,81 @@ class Transaction(models.Model):
 
     class Meta:
         db_table = 'transactions'
+
+
+class ManualWalletAdjustment(models.Model):
+    """Who made a manual wallet adjustment, and what it did to the wallet.
+
+    One row per manual add/deduct, written in the same database transaction as
+    its ledger row (``transaction_id``). The ledger row says which wallet moved
+    (see ``core.wallet_adjustments``); this row adds the admin responsible and
+    the balance before and after, which reports and reconciliation need.
+
+    Plain integer columns rather than ForeignKeys, like the affiliate ledger:
+    the record must outlive a deleted staff account, and deleting a transaction
+    or player must not make Django read a table an older database may lack.
+
+    Created by ``python manage.py ensure_manual_wallet_adjustments``.
+    Adjustments made before the table existed simply have no row.
+    """
+
+    class Source(models.TextChoices):
+        CONSOLE = 'console', 'Admin console'
+        SUPER_ADMIN = 'super_admin', 'Super Admin'
+
+    id = models.BigAutoField(primary_key=True)
+    transaction_id = models.BigIntegerField(unique=True)
+    user_id = models.BigIntegerField()
+    # real_money / bonus_money (core.wallet_adjustments.CATEGORIES).
+    wallet = models.CharField(max_length=20)
+    # Signed, as on the ledger row: a deduction is negative.
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    balance_before = models.DecimalField(max_digits=18, decimal_places=2)
+    balance_after = models.DecimalField(max_digits=18, decimal_places=2)
+    # users.id of the staff member, and their username at the time, so the
+    # record still names them after the account is renamed or removed.
+    admin_id = models.BigIntegerField(null=True, blank=True)
+    admin_label = models.CharField(max_length=255, null=True, blank=True)
+    source = models.CharField(max_length=20, choices=Source.choices,
+                              default=Source.CONSOLE)
+    ip_address = models.CharField(max_length=45, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'manual_wallet_adjustments'
+
+
+class PlayerBankAccount(models.Model):
+    """A bank account a player has saved for withdrawals.
+
+    The withdraw page lists these so the player picks one instead of typing
+    the details on every request (see ``core.bank_accounts``). A withdrawal
+    copies the details into its own ``reference_number`` when it is raised, so
+    editing or deleting an account later never changes a request already in
+    the admin queue.
+
+    ``user_id`` is a plain integer column, like ``ManualWalletAdjustment``: the
+    table's own foreign key (ON DELETE CASCADE) removes the rows with the
+    player, and deleting a player does not make Django read a table an older
+    database may lack.
+
+    Created by ``python manage.py ensure_player_bank_accounts``.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    user_id = models.BigIntegerField()
+    account_name = models.CharField(max_length=100)
+    account_number = models.CharField(max_length=20)
+    ifsc = models.CharField(max_length=11)
+    bank_name = models.CharField(max_length=100)
+    # Set each time a withdrawal is raised to this account; the withdraw page
+    # pre-selects the most recently used one.
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'player_bank_accounts'
 
 
 class WithdrawalStage(models.Model):
@@ -322,7 +419,7 @@ class GameSession(models.Model):
     game_name = models.CharField(max_length=150)
     member_account = models.CharField(max_length=100, db_index=True)
     launch_url = models.TextField(null=True, blank=True)
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     # Accumulated settlement totals across all rounds in this session.
     total_bet = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     total_win = models.DecimalField(max_digits=20, decimal_places=2, default=0)
@@ -393,7 +490,7 @@ class GameRound(models.Model):
     balance_after = models.DecimalField(
         max_digits=20, decimal_places=2, null=True, blank=True
     )
-    currency = models.CharField(max_length=10, default='USD')
+    currency = models.CharField(max_length=10, default='INR')
     provider_timestamp = models.CharField(max_length=50, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -402,9 +499,7 @@ class GameRound(models.Model):
 
 
 class GameCallbackLog(models.Model):
-    """Raw audit log of every inbound aggregator callback (replaces the legacy
-    bet_logs.txt file). Stores the raw + decrypted payloads and the processing
-    outcome for forensics and replay debugging."""
+    """Compatibility shape and result constants for game_callbacks.log."""
 
     class Result(models.TextChoices):
         SETTLED = 'settled', 'Settled'
@@ -425,6 +520,7 @@ class GameCallbackLog(models.Model):
 
     class Meta:
         db_table = 'game_callback_logs'
+        managed = False
 
 
 class Bet(models.Model):
@@ -494,6 +590,13 @@ class Bonus(models.Model):
         MASS = 'mass', 'All eligible players'
         TARGETED = 'targeted', 'Single account'
 
+    class AffiliateRule(models.TextChoices):
+        # The affiliates listed in bonus_excluded_affiliates are barred; an
+        # empty list means every player, referred or not, can take the bonus.
+        EXCLUDE = 'exclude', 'All except the selected affiliates'
+        # Only players referred by one of the listed affiliates qualify.
+        INCLUDE = 'include', 'Only the selected affiliates'
+
     id = models.BigAutoField(primary_key=True)
     name = models.CharField(max_length=100)
     display_title = models.CharField(max_length=150, null=True, blank=True)
@@ -546,6 +649,11 @@ class Bonus(models.Model):
     is_published = models.BooleanField(default=False)
     is_public = models.BooleanField(default=False)
     affiliate_id = models.BigIntegerField(null=True, blank=True)
+    # How the bonus_excluded_affiliates list for this bonus is read. Added by
+    # ``manage.py ensure_bonus_affiliate_rule``. See bonus_services._affiliate_error.
+    affiliate_rule = models.CharField(
+        max_length=10, choices=AffiliateRule.choices, default=AffiliateRule.EXCLUDE
+    )
     parent_bonus_id = models.BigIntegerField(null=True, blank=True)
     comment = models.TextField(null=True, blank=True)
     per_user_limit = models.IntegerField(null=True, blank=True)
@@ -667,13 +775,26 @@ class PlatformSetting(models.Model):
         db_table = 'platform_settings'
 
 
+# Card layouts the admin can pick for a home banner or a promotion poster:
+#   poster       the image alone, full width (the original look)
+#   image_left   split: image on the left; heading, description, button right
+#   image_right  the same, mirrored
+# Must match admin/src/components/admin/SplitLayoutFields.jsx and the theme5
+# SplitBanner (web/src/themes/theme5/components/SplitBanner.jsx).
+CARD_LAYOUTS = ('poster', 'image_left', 'image_right')
+
+
 class Banner(models.Model):
-    """Home-page hero carousel banner, managed by this product's own admin."""
+    """Home-page hero carousel banner, managed by this product's own admin.
+    ``layout`` / ``description`` / ``button_text``: see CARD_LAYOUTS."""
 
     id = models.BigAutoField(primary_key=True)
     title = models.CharField(max_length=150, null=True, blank=True)
     image_url = models.CharField(max_length=500)
     link_url = models.CharField(max_length=500, null=True, blank=True)
+    layout = models.CharField(max_length=20, default='poster')
+    description = models.TextField(null=True, blank=True)
+    button_text = models.CharField(max_length=60, null=True, blank=True)
     sort_order = models.IntegerField(default=0)
     status = models.CharField(max_length=20, default='draft')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -685,12 +806,16 @@ class Banner(models.Model):
 
 class PromotionPoster(models.Model):
     """Offer poster for the public /promotions page (image + optional link).
-    Distinct from Bonus catalogue rows served at GET /promotions."""
+    Distinct from Bonus catalogue rows served at GET /promotions.
+    ``layout`` / ``description`` / ``button_text``: see CARD_LAYOUTS."""
 
     id = models.BigAutoField(primary_key=True)
     title = models.CharField(max_length=150, null=True, blank=True)
     image_url = models.CharField(max_length=500)
     link_url = models.CharField(max_length=500, null=True, blank=True)
+    layout = models.CharField(max_length=20, default='poster')
+    description = models.TextField(null=True, blank=True)
+    button_text = models.CharField(max_length=60, null=True, blank=True)
     sort_order = models.IntegerField(default=0)
     status = models.CharField(max_length=20, default='draft')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -716,21 +841,25 @@ class Faq(models.Model):
         db_table = 'faqs'
 
 
-class AiCallLog(models.Model):
+class SuperAdminWebhookNonce(models.Model):
+    """Replay protection for Super Admin's signed *write* requests.
+
+    One row per ``(key_id, nonce)`` this product has accepted on a mutating
+    webhook call (see ``core/webhook_views.py``). Reads skip it: replaying a read
+    returns the same data. A write replayed inside the signature's 300-second
+    window collides on the unique pair and is refused, so a captured "adjust
+    balance" request cannot be sent twice. A table and not the cache for the
+    reason replay protection generally needs: LocMemCache is per-process.
+    """
+
     id = models.BigAutoField(primary_key=True)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, db_column='user_id')
-    voice_executive_id = models.CharField(max_length=50, null=True, blank=True)
-    duration_seconds = models.IntegerField(null=True, blank=True)
-    transcript = models.TextField(null=True, blank=True)
-    deposit_intent = models.BooleanField(default=False)
-    deposit_amount = models.DecimalField(
-        max_digits=18, decimal_places=2, null=True, blank=True
-    )
-    status = models.CharField(max_length=20, default='completed')
+    key_id = models.CharField(max_length=64)
+    nonce = models.CharField(max_length=96)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        db_table = 'ai_call_logs'
+        db_table = 'super_admin_webhook_nonces'
+        unique_together = (('key_id', 'nonce'),)
 
 
 # Affiliate program models live in their own module (a separate trust boundary,
@@ -743,3 +872,9 @@ from core.affiliate_models import *  # noqa: E402,F401,F403
 # Agent panel models, on the same terms: their own trust boundary, their own
 # module, re-exported here so `from core.models import Agent` keeps working.
 from core.agent_models import *  # noqa: E402,F401,F403
+
+# Affiliate managers, on the same terms.
+from core.affiliate_manager_models import *  # noqa: E402,F401,F403
+
+# Register the console models even when URL configuration checks are skipped.
+from core import backoffice_models  # noqa: E402,F401

@@ -161,7 +161,7 @@ export default function DashboardPage() {
         <StatTile title="TOTAL BETS" tone="rose" value={num(data?.totalBets)} />
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-3">
+      <div className="grid gap-5 lg:grid-cols-2">
         <StatTile
           title="Sum Of Deposits"
           tone="emerald"
@@ -232,46 +232,9 @@ export default function DashboardPage() {
           />
         </Card>
 
-        <Card title="Top 5 Winning Markets" bodyClassName="!px-0">
-          <MiniTable
-            loading={loading}
-            error={error}
-            onRetry={reload}
-            rows={data?.topWinningMarkets}
-            columns={[
-              { key: 'sport', label: 'Sport' },
-              { key: 'market', label: 'Market' },
-              {
-                key: 'amount',
-                label: 'Amount',
-                align: 'right',
-                render: (row) => money(row.amount),
-              },
-            ]}
-          />
-        </Card>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-2">
-        <Card title="Top 5 Losing Markets" bodyClassName="!px-0">
-          <MiniTable
-            loading={loading}
-            error={error}
-            onRetry={reload}
-            rows={data?.topLosingMarkets}
-            columns={[
-              { key: 'sport', label: 'Sport' },
-              { key: 'market', label: 'Market' },
-              {
-                key: 'amount',
-                label: 'Amount',
-                align: 'right',
-                render: (row) => money(row.amount),
-              },
-            ]}
-          />
-        </Card>
-
         <Card title="Deposit Count Top 10" bodyClassName="!px-0">
           <MiniTable
             loading={loading}

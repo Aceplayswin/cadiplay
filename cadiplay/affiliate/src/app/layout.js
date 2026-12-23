@@ -16,7 +16,10 @@ export const metadata = {
     + 'referrals, commission and payouts.',
   icons: {
     icon: [{ url: '/icon-512.png', sizes: '512x512', type: 'image/png' }],
+    apple: [{ url: '/icon-512.png', sizes: '512x512' }],
   },
+  // Lets partners install the portal to their home screen.
+  manifest: '/manifest.webmanifest',
 };
 
 export default function RootLayout({ children }) {

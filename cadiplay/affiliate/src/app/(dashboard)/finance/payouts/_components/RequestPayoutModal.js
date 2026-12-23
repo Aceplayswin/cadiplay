@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { AlertCircle, X, Check, ArrowUpRight, CreditCard, Globe } from 'lucide-react';
 import { affiliateApi } from '../../../../../services/affiliateApi';
-import { usd } from '../../../../../lib/format';
+import { inr } from '../../../../../lib/format';
 
 const METHOD_ICONS = {
   bank: CreditCard,
@@ -18,9 +18,7 @@ export default function RequestPayoutModal({
   onClose,
   onRequested,
 }) {
-  const shownBalance = Number(balance || 0) / 100;
-  const shownMinimum = Number(minimumThreshold || 0) / 100;
-  const [amount, setAmount] = useState(shownBalance);
+  const [amount, setAmount] = useState(balance);
   const [methodId, setMethodId] = useState(
     methods.find((m) => m.is_primary)?.id || methods[0]?.id,
   );
@@ -29,7 +27,7 @@ export default function RequestPayoutModal({
   const [error, setError] = useState('');
 
   const selectedMethod = methods.find((m) => m.id === methodId);
-  const canSubmit = amount >= shownMinimum && amount > 0 && amount <= shownBalance;
+  const canSubmit = amount >= minimumThreshold && amount > 0 && amount <= balance;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -40,7 +38,7 @@ export default function RequestPayoutModal({
     try {
       await affiliateApi('/api/v1/affiliate/payouts/request', {
         method: 'POST',
-        body: JSON.stringify({ amount: amount * 100, methodId }),
+        body: JSON.stringify({ amount, methodId }),
       });
       setDone(true);
       // Brief success state, then let the page refetch the new balance.
@@ -100,7 +98,7 @@ export default function RequestPayoutModal({
                   Available
                 </p>
                 <p className="mt-2 text-3xl font-black text-slate-900 dark:text-slate-100">
-                  {usd(balance)}
+                  {inr(balance)}
                 </p>
               </div>
               <div className="rounded-2xl bg-slate-50 dark:bg-slate-950/30 p-4">
@@ -108,7 +106,7 @@ export default function RequestPayoutModal({
                   Minimum
                 </p>
                 <p className="mt-2 text-3xl font-black text-slate-900 dark:text-slate-100">
-                  {usd(minimumThreshold)}
+                  {inr(minimumThreshold)}
                 </p>
               </div>
               <div className="rounded-2xl bg-slate-50 dark:bg-slate-950/30 p-4">
@@ -130,11 +128,24 @@ export default function RequestPayoutModal({
                 <input
                   type="number"
                   min="0"
-                  max={shownBalance}
+                  max={balance}
                   value={amount}
                   onChange={(e) => setAmount(Number(e.target.value))}
                   className="mt-2 w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 transition-colors"
                 />
+                {/* Quick amounts. The API pays the exact amount selected. */}
+                <div className="mt-2 grid grid-cols-4 gap-1.5">
+                  {[25, 50, 75, 100].map((share) => (
+                    <button
+                      key={share}
+                      type="button"
+                      onClick={() => setAmount(Math.floor((balance * share) / 100 * 100) / 100)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:border-brand-500 hover:text-brand-600"
+                    >
+                      {share === 100 ? 'Max' : `${share}%`}
+                    </button>
+                  ))}
+                </div>
               </label>
 
               <label className="block">

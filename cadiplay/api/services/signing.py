@@ -1,18 +1,8 @@
-"""Shared primitives for the product's signed-request contracts.
+"""Shared primitives for the product's signed Super Admin request contract.
 
-Two independent trust domains sign requests to this API:
-
-* Super Admin -> product data pulls (``X-SA-*``), verified by
-  :mod:`services.webhook_verify`;
-* affiliate partners -> the affiliate API (``X-Aff-*``), verified by
-  :mod:`core.affiliate_auth`.
-
-Both use the same scheme — RSA-PSS, MGF1(SHA-256), salt length = digest length,
-over SHA-256 of a canonical string — so the crypto lives here once instead of
-being copy-pasted per domain. What stays *per domain* is the header namespace
-and the key lookup: an affiliate key must never verify a Super Admin request or
-the reverse, so each caller owns its own header constants and resolver rather
-than sharing a parameterised parser with a mode flag.
+Super Admin product data pulls use ``X-SA-*`` headers and are verified by
+:mod:`services.webhook_verify`. Requests use RSA-PSS, MGF1(SHA-256), and a salt
+length equal to the digest length over SHA-256 of a canonical string.
 
 The canonical-string construction below is a contract shared with the Super
 Admin side (``super_admin/api/docs/product_verifier_reference.py``). Changing

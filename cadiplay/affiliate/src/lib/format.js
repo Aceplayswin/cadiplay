@@ -1,8 +1,8 @@
-// Shared formatting. Amounts are stored at 100x the USDT figure shown.
+// Shared formatting. Mirrors dollara/admin's helpers so the two consoles read
+// identically — the affiliate programme is INR like the rest of the platform.
 
-export function usd(value) {
-  return `USDT ${(Number(value || 0) / 100).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
+export function inr(value) {
+  return `₹${Number(value || 0).toLocaleString('en-IN', {
     maximumFractionDigits: 2,
   })}`;
 }
