@@ -8,19 +8,19 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: mahakalworld-${{ github.ref }}
+  group: cadiplay-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  APP_DIR: ${{ vars.APP_DIR || '/var/www/mahakalworld' }}
+  APP_DIR: ${{ vars.APP_DIR || '/var/www/cadiplay' }}
   NODE_MAJOR: ${{ vars.NODE_MAJOR || '20' }}
   PYTHON_VERSION: ${{ vars.PYTHON_VERSION || '3.12' }}
-  DOMAIN: ${{ vars.DOMAIN || 'mahakalworld.online' }}
-  API_DOMAIN: ${{ vars.API_DOMAIN || 'api.mahakalworld.online' }}
-  ADMIN_DOMAIN: ${{ vars.ADMIN_DOMAIN || 'admin.mahakalworld.online' }}
-  AFFILIATE_DOMAIN: ${{ vars.AFFILIATE_DOMAIN || 'affiliate.mahakalworld.online' }}
-  AFFILIATE_MANAGER_DOMAIN: ${{ vars.AFFILIATE_MANAGER_DOMAIN || 'manager.affiliate.mahakalworld.online' }}
-  AGENT_DOMAIN: ${{ vars.AGENT_DOMAIN || 'agent.mahakalworld.online' }}
+  DOMAIN: ${{ vars.DOMAIN || 'cadiplay.online' }}
+  API_DOMAIN: ${{ vars.API_DOMAIN || 'api.cadiplay.online' }}
+  ADMIN_DOMAIN: ${{ vars.ADMIN_DOMAIN || 'admin.cadiplay.online' }}
+  AFFILIATE_DOMAIN: ${{ vars.AFFILIATE_DOMAIN || 'affiliate.cadiplay.online' }}
+  AFFILIATE_MANAGER_DOMAIN: ${{ vars.AFFILIATE_MANAGER_DOMAIN || 'manager.affiliate.cadiplay.online' }}
+  AGENT_DOMAIN: ${{ vars.AGENT_DOMAIN || 'agent.cadiplay.online' }}
   TLS_EMAIL: ${{ vars.TLS_EMAIL }}
   # Always exactly '0' or '1' (comparison is case-insensitive); unset means on.
   MYSQL_REMOTE_ACCESS: ${{ contains(fromJSON('["0","false","no","off"]'), vars.MYSQL_REMOTE_ACCESS) && '0' || '1' }}
@@ -220,8 +220,8 @@ jobs:
             ""|localhost|127.0.0.1) local_db=1 ;;
             *) local_db=0 ;;
           esac
-          scp "$RUNNER_TEMP/release/.github/deploy/server-setup.sh" server:/tmp/mahakalworld-server-setup.sh
-          ssh server "sudo env APP_DIR='$APP_DIR' DEPLOY_USER='$EC2_USER' NODE_MAJOR='$NODE_MAJOR' ENABLE_TLS=1 LOCAL_DB='$local_db' MYSQL_REMOTE_ACCESS='$MYSQL_REMOTE_ACCESS' bash /tmp/mahakalworld-server-setup.sh < /dev/null && rm -f /tmp/mahakalworld-server-setup.sh"
+          scp "$RUNNER_TEMP/release/.github/deploy/server-setup.sh" server:/tmp/cadiplay-server-setup.sh
+          ssh server "sudo env APP_DIR='$APP_DIR' DEPLOY_USER='$EC2_USER' NODE_MAJOR='$NODE_MAJOR' ENABLE_TLS=1 LOCAL_DB='$local_db' MYSQL_REMOTE_ACCESS='$MYSQL_REMOTE_ACCESS' bash /tmp/cadiplay-server-setup.sh < /dev/null && rm -f /tmp/cadiplay-server-setup.sh"
 
       - name: Upload release
         run: |
