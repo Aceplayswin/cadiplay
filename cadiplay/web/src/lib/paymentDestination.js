@@ -8,6 +8,8 @@
 // themes must render the rows this module returns rather than invent their own
 // mapping — that is what keeps five themes and the admin console in agreement.
 
+import { formatMoney } from '@/lib/money';
+
 export const TYPE_LABELS = {
   upi: 'UPI',
   bank: 'Bank transfer',
@@ -79,7 +81,8 @@ export function hasDestination(method) {
   );
 }
 
-const inr = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
+// Method limits are in the platform currency (USDT), like every amount.
+const inr = (n) => formatMoney(n, { trim: true });
 
 function limits(method) {
   const min = Number(method?.min_amount ?? 0) || 0;

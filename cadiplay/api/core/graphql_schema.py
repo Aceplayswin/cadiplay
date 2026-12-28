@@ -7,6 +7,7 @@ from strawberry.types import Info
 
 from core import services
 from core.models import Transaction, User, UserSetting
+from core.currency import CURRENCY
 
 
 @strawberry.type
@@ -173,7 +174,7 @@ class Query:
             full_name=user.full_name,
             phone=user.phone,
             account_status=user.account_status,
-            currency=prefs.currency if prefs else 'INR',
+            currency=prefs.currency if prefs else CURRENCY,
             website_language=prefs.website_language if prefs else 'en',
             country_code=user.country_code,
             state=user.state,

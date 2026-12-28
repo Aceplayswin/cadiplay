@@ -78,8 +78,11 @@ cp .env.example .env
 ### Run
 
 ```bash
-python manage.py runserver 0.0.0.0:5000
+uvicorn config.asgi:application --host 0.0.0.0 --port 5000 --reload
 ```
+
+This serves HTTP (REST, GraphQL) and the `/ws` WebSocket feed. Drop `--reload`
+in production. `python manage.py runserver` still serves HTTP but not WebSockets.
 
 For a fresh empty database, load `database/init.sql` (schema only) once, then
 the starting rows in `database/seed/*.sql` in file-name order. For an existing
@@ -111,12 +114,32 @@ the archive, then drops only the successfully archived legacy tables. The
 production deployment runs this once automatically and preserves `logs/`
 between releases.
 
+### Currency (USDT)
+
+The platform runs on one currency, `PLATFORM_CURRENCY=USDT`: wallets, bets,
+bonuses, affiliate commission and agent credit, and the currency sent to the
+game aggregator. UPI / bank requests also store the rupee figure and the rate
+(`fiat_amount`, `fiat_currency`, `exchange_rate`) at `USDT_INR_RATE` (default
+100), editable in Admin → Settings → Currency. The full design is in
+[`../../currency.md`](../../currency.md).
+
+Upgrading a database that holds INR amounts (back up first; run once):
+
+```bash
+python manage.py migrate core                       # adds the fiat columns (0003)
+python manage.py convert_currency_to_usdt --dry-run
+python manage.py convert_currency_to_usdt --yes
+python manage.py convert_currency_to_usdt --database demo --yes
+python manage.py demo_db sync
+```
+
 ## Endpoints
 
 | Path | Description |
 |------|-------------|
 | `GET /health` | Health check (includes PyTorch version) |
 | `GET /api/v1/branding` | White-label branding for the resolved tenant (fallback) |
+| `GET /api/v1/currency` | Platform currency, USDT→INR rate and cashier limits (public) |
 | `POST /api/v1/auth/...` | Per-tenant auth (login, OTP, demo) |
 | `GET/POST /api/v1/wallet...`, `/games...` | Per-tenant features |
 | `POST /api/v1/games/launch` | Launch an aggregator game (see [docs/GAMES.md](docs/GAMES.md)) |

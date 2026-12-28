@@ -1,7 +1,9 @@
+from core.currency import CURRENCY
+
 COUNTRY_CONFIG = {
     'IN': {
         'countryCode': 'IN',
-        'currency': 'INR',
+        'currency': CURRENCY,
         'language': 'hi',
         'paymentMethods': ['upi', 'imps', 'bank_transfer', 'crypto'],
     },

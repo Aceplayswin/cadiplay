@@ -6,8 +6,9 @@
 import { useEffect, useState } from 'react';
 import { Trophy } from 'lucide-react';
 import { api } from '@/services/api';
+import { formatMoney } from '@/lib/money';
 
-const inr = (n) => `₹${Number(n ?? 0).toLocaleString('en-IN')}`;
+const inr = (n) => formatMoney(n, { trim: true });
 
 export function useBigWins(limit = 12, refreshMs = 45000) {
   const [wins, setWins] = useState([]);

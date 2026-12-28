@@ -136,7 +136,7 @@ class Affiliate(models.Model):
     onboarding_complete = models.BooleanField(default=False)
     terms_accepted_at = models.DateTimeField(null=True, blank=True)
     timezone = models.CharField(max_length=64, default='Asia/Kolkata')
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     notification_prefs = models.JSONField(null=True, blank=True)
     # Application fields, captured by the public apply form.
     traffic_source = models.CharField(max_length=60, null=True, blank=True)
@@ -312,7 +312,7 @@ class AffiliateCommissionLedger(models.Model):
     base_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     rate = models.DecimalField(max_digits=6, decimal_places=2, default=0)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.PENDING
     )
@@ -348,12 +348,17 @@ class AffiliatePayout(models.Model):
         Affiliate, on_delete=models.CASCADE, db_column='affiliate_id'
     )
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     method_id = models.BigIntegerField(null=True, blank=True)
     # Snapshotted at request time so history stays readable after a method is
     # edited or deleted.
     method_label = models.CharField(max_length=120, null=True, blank=True)
     method_details = models.CharField(max_length=255, null=True, blank=True)
+    # Rupees to send for a UPI / bank payout and the rate fixed at request time
+    # (core/currency.py). NULL for a crypto payout, which is paid in `currency`.
+    fiat_amount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    fiat_currency = models.CharField(max_length=10, null=True, blank=True)
+    exchange_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.REQUESTED
     )

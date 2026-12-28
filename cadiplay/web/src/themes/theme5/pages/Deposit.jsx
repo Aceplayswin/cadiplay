@@ -6,6 +6,10 @@
 // code + UPI ID, bank: the receiving account, crypto: network + wallet address.
 // Every method is paid out of band from the player's own app, so a screenshot
 // is the evidence an admin checks before crediting.
+//
+// Amounts are in USDT (the platform currency). For a UPI / bank / e-wallet
+// method the player pays rupees: the page shows "Pay ₹X" at the current rate,
+// and the API records the same figure and rate on the request.
 
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -16,9 +20,9 @@ import { useAuthStore } from '@/store/auth';
 import { useDepositMethods } from '@/hooks/useDepositMethods';
 import { ReceivingDetails } from '@/components/payments/ReceivingDetails';
 import { amountWithinLimits, hasDestination, methodDescription } from '@/lib/paymentDestination';
+import { useCurrency } from '@/hooks/useCurrency';
+import { formatFiat, formatMoney, isFiatMethod, toFiat } from '@/lib/money';
 import { T5Card, t5Input, t5BtnPrimary, T5FormPage } from '../components/ui';
-
-const QUICK_AMOUNTS = [500, 1000, 2500, 5000, 10000];
 
 const MAX_PROOF_BYTES = 5 * 1024 * 1024;
 const PROOF_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
@@ -70,8 +74,15 @@ export default function Theme5Deposit() {
     error: methodsError,
   } = useDepositMethods(isHydrated && Boolean(token));
 
+  const currency = useCurrency();
   const numAmount = parseFloat(amount) || 0;
   const selectedMethod = methods.find((pm) => pm.code === method) ?? null;
+  // Rupees the player sends for a UPI / bank / e-wallet method (null for crypto).
+  const fiatDue =
+    selectedMethod && numAmount > 0 && isFiatMethod(selectedMethod.method_type, currency)
+      ? toFiat(numAmount, currency.rate)
+      : null;
+  const belowMinimum = numAmount > 0 && numAmount < currency.minDeposit;
   // Every admin-configured method is paid manually, so proof is always asked
   // for once a method is chosen.
   const needsProof = Boolean(selectedMethod);
@@ -195,6 +206,7 @@ export default function Theme5Deposit() {
     !uploading &&
     !hasPending &&
     numAmount > 0 &&
+    !belowMinimum &&
     Boolean(selectedMethod) &&
     limit.ok &&
     (!needsProof || Boolean(proofUrl));
@@ -214,23 +226,35 @@ export default function Theme5Deposit() {
         </p>
       ) : null}
       <T5Card className="mt-4 p-6">
-        <label className="text-sm text-[#64748b]">Enter Amount (₹)</label>
+        <label className="text-sm text-[#64748b]">Enter Amount ({currency.currency})</label>
         <input
           type="number"
+          min="0"
+          step="0.01"
+          inputMode="decimal"
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
           placeholder="0"
           className={`${t5Input} mt-2 text-2xl`}
         />
+        <p className="mt-2 text-xs text-[#94a3b8]">
+          Minimum {formatMoney(currency.minDeposit, { trim: true })} · UPI &amp; bank are paid in
+          rupees at 1 {currency.currency} = {formatFiat(currency.rate, { trim: true })}
+        </p>
+        {belowMinimum ? (
+          <p className="mt-2 text-sm font-bold text-[#b45309]">
+            Minimum deposit is {formatMoney(currency.minDeposit, { trim: true })}.
+          </p>
+        ) : null}
         <div className="mt-4 flex flex-wrap gap-2">
-          {QUICK_AMOUNTS.map((a) => (
+          {currency.quickAmounts.map((a) => (
             <button
               key={a}
               type="button"
               onClick={() => setAmount(String(a))}
               className="rounded-lg border border-black/10 bg-white px-4 py-2 text-sm font-bold text-[#0f1b33] shadow-sm transition hover:border-[#1d4ed8] hover:text-[#1d4ed8]"
             >
-              ₹{a.toLocaleString('en-IN')}
+              {formatMoney(a, { trim: true })}
             </button>
           ))}
         </div>
@@ -274,6 +298,17 @@ export default function Theme5Deposit() {
         {selectedMethod && numAmount > 0 && !limit.ok && (
           <p className="mt-3 text-sm font-bold text-[#b45309]">{limit.message}</p>
         )}
+        {fiatDue !== null && limit.ok && !belowMinimum ? (
+          <div className="mt-3 rounded-lg border border-[#1d4ed8]/25 bg-[#eff4ff] px-4 py-3">
+            <p className="text-sm font-black text-[#1d4ed8]">
+              Pay {formatFiat(fiatDue)} for {formatMoney(numAmount)}
+            </p>
+            <p className="mt-0.5 text-xs text-[#64748b]">
+              Rate 1 {currency.currency} = {formatFiat(currency.rate, { trim: true })}. Send exactly
+              this many rupees; your wallet is credited in {currency.currency}.
+            </p>
+          </div>
+        ) : null}
       </T5Card>
 
       {/* Where to send the money — the block for the selected method's type. */}
@@ -282,7 +317,11 @@ export default function Theme5Deposit() {
           <ReceivingDetails
             method={selectedMethod}
             styles={RECEIVING_STYLES}
-            note="Transfer the amount to this account, then upload your payment proof below."
+            note={
+              fiatDue !== null
+                ? `Transfer ${formatFiat(fiatDue)} to this account, then upload your payment proof below.`
+                : 'Transfer the amount to this account, then upload your payment proof below.'
+            }
           />
         </T5Card>
       )}
@@ -404,8 +443,12 @@ export default function Theme5Deposit() {
         <div className="mt-4 rounded-lg border border-[#1d4ed8]/25 bg-[#eff4ff] p-4 text-center">
           <p className="text-sm font-black text-[#1d4ed8]">Deposit submitted — pending approval</p>
           <p className="mt-1 text-xs text-[#64748b]">
-            Request ID: {result.transactionId}. Our team is reviewing your payment
-            proof — your wallet is credited once it is approved.
+            Request ID: {result.transactionId}.
+            {result.fiatAmount != null
+              ? ` You paid ${formatFiat(result.fiatAmount)} at 1 ${result.currency || currency.currency} = ${formatFiat(result.exchangeRate, { trim: true })}.`
+              : ''}{' '}
+            Our team is reviewing your payment proof — your wallet is credited
+            once it is approved.
           </p>
         </div>
       )}

@@ -420,7 +420,7 @@ function CommissionTab({ data, onEdit }) {
             <Row label="Model">{enabled ? '% of affiliate commission' : 'No manager commission'}</Row>
             <Row label="Rate">{enabled ? `${rate}%` : '—'}</Row>
             <Row label="Assigned affiliates">{fmtCount(data.assigned_count)}</Row>
-            <Row label="Currency">INR</Row>
+            <Row label="Currency">USDT</Row>
           </dl>
           <p className="mt-auto pt-3 text-xs leading-5 text-slate-500">
             Stored on the manager only. Editing does not change any affiliate&apos;s plan, rate, ledger or balance.

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useGamePlay } from '@/hooks/useGamePlay';
+import { formatMoney } from '@/lib/money';
 
 const STYLES = {
   theme1: {
@@ -176,7 +177,7 @@ export function GamePlayView({ slug, variant = 'theme1' }) {
           </>
         ) : (
           <>
-            <label className={s.label}>Bet amount (₹)</label>
+            <label className={s.label}>Bet amount (USDT)</label>
             <input
               type="number"
               value={betAmount}
@@ -184,7 +185,7 @@ export function GamePlayView({ slug, variant = 'theme1' }) {
               className={s.input}
             />
             <p className={s.limits}>
-              Min ₹{game.min_bet} · Max ₹{game.max_bet}
+              Min {formatMoney(game.min_bet, { trim: true })} · Max {formatMoney(game.max_bet, { trim: true })}
             </p>
             {token ? (
               <button type="button" onClick={placeBet} className={s.btn}>

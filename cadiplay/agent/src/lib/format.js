@@ -1,12 +1,20 @@
 // Shared formatting. Mirrors dollara/affiliate's helpers so the consoles read
-// identically — the platform is INR throughout.
+// identically — the platform is USDT throughout.
 
-/** Money, always two decimals, so a column of numbers lines up. */
+export const CURRENCY = 'USDT';
+
+/** Money (USDT), always two decimals, so a column of numbers lines up. No unit:
+ *  tables head the column with the currency; use `moneyWithUnit` in text. */
 export function money(value) {
-  return Number(value || 0).toLocaleString('en-IN', {
+  return Number(value || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+}
+
+/** "1,250.00 USDT" */
+export function moneyWithUnit(value) {
+  return `${money(value)} ${CURRENCY}`;
 }
 
 export function num(value) {

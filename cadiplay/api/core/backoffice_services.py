@@ -36,6 +36,7 @@ from core.backoffice_models import (
     StaffGroup,
     StaffGroupPermission,
 )
+from core.currency import CURRENCY
 
 # --------------------------------------------------------------------------
 # Shared helpers
@@ -327,7 +328,7 @@ def players_online(params):
             'logins': login_counts.get(u.id, 0),
             'deposits': 'Yes' if deposit_totals.get(u.id) else 'No',
             'balance': _f(wallet.main_balance) if wallet else 0.0,
-            'currency': prefs.currency if prefs else 'INR',
+            'currency': prefs.currency if prefs else CURRENCY,
         })
     limit, offset = paging(params)
     return {

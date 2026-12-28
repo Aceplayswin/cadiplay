@@ -47,6 +47,8 @@ from core.login_protection import verify_password
 from core.models import GameRound, PlatformSetting, Transaction, User, UserSetting
 from core.services import _check_password, hash_password
 from tenants.state import get_current_tenant_id, tenant_atomic
+from core import currency as currency_lib
+from core.currency import CURRENCY
 
 logger = logging.getLogger('affiliate')
 
@@ -55,23 +57,23 @@ CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 SETTINGS_KEY = 'affiliate_program'
 
 # Fallbacks used only when the platform_settings row is missing entirely (a DB
-# that predates the migration). Amounts are INR.
+# that predates the migration). Amounts are in the platform currency (USDT).
 DEFAULT_PROGRAM_SETTINGS = {
     'default_commission_type': 'revenue_share',
     'default_commission_rate': 30,
-    'default_cpa_amount': 500,
+    'default_cpa_amount': 5,
     'default_override_rate': 5,
     'default_hybrid_cpa_days': 30,
-    'cpa_min_deposit': 500,
+    'cpa_min_deposit': 5,
     # A referred player earns commission once their deposits add up to at least
     # this much within their first this-many deposits, inside this many days of
     # signup. Per-affiliate 0 inherits these.
-    'default_min_deposit': 4000,
+    'default_min_deposit': 40,
     'default_min_redeposits': 5,
     'default_qualification_period_days': 15,
     'cookie_window_days': 30,
     'attribution_model': 'last_click',
-    'min_payout_threshold': 5000,
+    'min_payout_threshold': 50,
     'payout_cycle': 'monthly',
     'auto_approve_days': 7,
     'max_override_depth': 3,
@@ -91,7 +93,7 @@ DEFAULT_PROGRAM_SETTINGS = {
     'fraud_block_disposable_emails': True,
     'fraud_flag_self_referral': True,
     'click_retention_days': 180,
-    'currency': 'INR',
+    'currency': CURRENCY,
     # --- Portal extensions (core/affiliate_plus.py). Every key below is read
     # --- with a safe fallback, and none of them changes money unless an admin
     # --- switches it on. The portal never shows round-by-round play, so there
@@ -154,6 +156,8 @@ def get_program_settings() -> dict:
                 value = {}
         if isinstance(value, dict):
             merged.update(value)
+    # One currency platform-wide: a stored 'INR' from an older seed is stale.
+    merged['currency'] = CURRENCY
     return merged
 
 
@@ -181,15 +185,15 @@ def money(value) -> Decimal:
 def f(value) -> float:
     """Serialize a Decimal for JSON.
 
-    The house convention. Loses precision past 2^53, which INR amounts at this
+    The house convention. Loses precision past 2^53, which USDT amounts at this
     scale will not reach.
     """
     return float(value or 0)
 
 
-def inr(value) -> str:
-    """Server-formatted money, for labels the client shows verbatim."""
-    return f'₹{Decimal(str(value or 0)):,.2f}'.replace('.00', '')
+def money_label(value) -> str:
+    """Server-formatted money, for labels the client shows verbatim: '12.5 USDT'."""
+    return f'{Decimal(str(value or 0)):,.2f}'.replace('.00', '') + f' {CURRENCY}'
 
 
 def _rate_or_default(affiliate_value, default_value) -> Decimal:
@@ -645,7 +649,7 @@ def serialize_ledger_entry(entry: AffiliateCommissionLedger,
         # A label rather than the client re-deriving one: the server knows
         # whether the base is NGR or an FTD, and the currency.
         'base_label': f'{_BASE_LABELS.get(entry.base_kind, entry.base_kind)}: '
-                      f'{inr(entry.base_amount)}',
+                      f'{money_label(entry.base_amount)}',
         'rate': f(entry.rate),
         'amount': f(entry.amount),
         'currency': entry.currency,
@@ -670,6 +674,10 @@ def serialize_payout(payout: AffiliatePayout, entry_count: int = 0) -> dict:
         'method_id': payout.method_id,
         'method_label': payout.method_label,
         'method_details': payout.method_details,
+        # Rupee side of a bank/UPI payout, frozen at request time (None for crypto).
+        'fiat_amount': f(payout.fiat_amount) if payout.fiat_amount is not None else None,
+        'fiat_currency': payout.fiat_currency,
+        'exchange_rate': f(payout.exchange_rate) if payout.exchange_rate is not None else None,
         'reference': payout.reference,
         'rejection_reason': payout.rejection_reason,
         'requested_at': _iso(payout.requested_at or payout.created_at),
@@ -1309,7 +1317,7 @@ def record_deposit(user_id: int, amount, transaction_id=None) -> bool:
 
     if is_ftd:
         notify(referral.affiliate_id, 'ftd', 'First deposit',
-               f'A referred player made their first deposit of {inr(amount)}.',
+               f'A referred player made their first deposit of {money_label(amount)}.',
                {'referral_id': referral.id})
 
     # With qualification terms set, the bounty waits until this deposit is the
@@ -1584,7 +1592,7 @@ def get_activity(affiliate: Affiliate, limit: int = 12) -> dict:
     ).order_by('-created_at')[:limit]:
         events.append({
             'type': 'payout',
-            'text': f'Payout {inr(payout.amount)} — {payout.status}',
+            'text': f'Payout {money_label(payout.amount)} — {payout.status}',
             'at': _iso(payout.processed_at or payout.requested_at or payout.created_at),
         })
 
@@ -2019,8 +2027,8 @@ def request_payout(affiliate: Affiliate, *, amount=None, method_id=None) -> dict
             raise ValueError('You have no approved commission available to withdraw.')
         if available < threshold:
             raise ValueError(
-                f'Minimum payout is {inr(threshold)}. Your available balance is '
-                f'{inr(available)}.'
+                f'Minimum payout is {money_label(threshold)}. Your available balance is '
+                f'{money_label(available)}.'
             )
 
         try:
@@ -2032,7 +2040,7 @@ def request_payout(affiliate: Affiliate, *, amount=None, method_id=None) -> dict
         if requested > available:
             raise ValueError('Requested amount exceeds your available balance.')
         if requested < threshold:
-            raise ValueError(f'Minimum payout is {inr(threshold)}.')
+            raise ValueError(f'Minimum payout is {money_label(threshold)}.')
 
         # Claim the exact amount requested. When the final ledger entry is
         # larger than the remainder, split it into a paid portion and an
@@ -2079,10 +2087,12 @@ def request_payout(affiliate: Affiliate, *, amount=None, method_id=None) -> dict
         payout = AffiliatePayout.objects.create(
             affiliate_id=affiliate.id,
             amount=requested,
-            currency=affiliate.currency or settings['currency'],
+            currency=CURRENCY,
             method_id=method.id,
             method_label=method.label or method.get_method_type_display(),
             method_details=method.masked_details,
+            # Bank / UPI payouts are sent in rupees: freeze the rate now.
+            **currency_lib.fiat_snapshot(requested, method.method_type),
             status=AffiliatePayout.Status.REQUESTED,
             requested_at=timezone.now(),
         )

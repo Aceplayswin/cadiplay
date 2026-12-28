@@ -10,6 +10,19 @@ class CoreConfig(AppConfig):
     name = 'core'
 
     def ready(self):
+        # `runserver` restarts when .env changes too (settings re-read it then).
+        try:
+            from django.utils.autoreload import autoreload_started
+
+            def _watch_env(sender, **kwargs):
+                from django.conf import settings
+
+                sender.extra_files.add(settings.BASE_DIR / '.env')
+
+            autoreload_started.connect(_watch_env, dispatch_uid='core.watch_dotenv')
+        except Exception:  # pragma: no cover - dev convenience only
+            logger.debug('.env not watched by the autoreloader', exc_info=True)
+
         # Log resolved aggregator endpoints once at startup (no secrets).
         try:
             from django.conf import settings

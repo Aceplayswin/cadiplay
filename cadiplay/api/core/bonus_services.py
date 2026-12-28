@@ -45,11 +45,13 @@ from decimal import Decimal
 from django.db.models import F, Sum
 from django.utils import timezone
 
+from core import currency as currency_lib
 from core.models import (
     Bonus, BonusProvider, GameRound, Transaction, User, UserBonus, UserSetting,
     Wallet,
 )
 from tenants.state import tenant_atomic
+from core.currency import CURRENCY
 
 ZERO = Decimal('0')
 
@@ -285,8 +287,8 @@ def _requirement_error(bonus: Bonus, user_id: int) -> str | None:
     for req in claim_requirements(bonus, user_id):
         if not req['met']:
             return (
-                f"{req['label']} must reach ₹{req['required']:,.2f} to claim this "
-                f"bonus (you are at ₹{req['current']:,.2f})."
+                f"{req['label']} must reach {currency_lib.money(req['required'])} to claim this "
+                f"bonus (you are at {currency_lib.money(req['current'])})."
             )
     return None
 
@@ -376,7 +378,7 @@ def _award_bonus(
 
     with tenant_atomic():
         # Materialise the wallet so the credit below never races a missing row.
-        Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': 'INR'})
+        Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': CURRENCY})
 
         user_bonus = UserBonus.objects.create(
             user_id=user_id,
@@ -805,7 +807,7 @@ def preview_coupon(user_id: int, code: str) -> dict:
     """Check a code without redeeming it — powers the web form's live validation.
 
     Returns the reward the player would get and whether they can take it, so the
-    UI can show "₹100 — ready to redeem" before they commit.
+    UI can show "100 USDT — ready to redeem" before they commit.
     """
     bonus = find_coupon(code)
     if not bonus:

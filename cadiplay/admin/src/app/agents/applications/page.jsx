@@ -407,7 +407,7 @@ export default function AgentApplicationsPage() {
                   <Wallet className="h-3.5 w-3.5 text-emerald-400" /> Terms
                 </p>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                  <Field label="Opening credit (₹)" className="col-span-2 sm:col-span-1">
+                  <Field label="Opening credit (USDT)" className="col-span-2 sm:col-span-1">
                     <Input
                       type="number"
                       min="0"

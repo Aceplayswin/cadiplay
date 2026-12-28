@@ -137,14 +137,14 @@ export function fmtDayShort(iso) {
 // ── Numbers ────────────────────────────────────────────────────────────────
 
 // Two decimals so a midline like 1,250 reads 1.25K, not a rounded 1.3K.
-const compactFormat = new Intl.NumberFormat('en-IN', {
+const compactFormat = new Intl.NumberFormat('en-US', {
   notation: 'compact',
   maximumFractionDigits: 2,
 });
 
-/** Axis-tick style: 950, 1.25K, 3.4L. */
+/** Axis-tick style: 950, 1.25K, 3.4M (USDT when `money`). */
 export function compact(value, money = false) {
   const v = Number(value) || 0;
   const text = Math.abs(v) < 1000 ? num(v) : compactFormat.format(v);
-  return money ? `₹${text}` : text;
+  return money ? `${text} USDT` : text;
 }

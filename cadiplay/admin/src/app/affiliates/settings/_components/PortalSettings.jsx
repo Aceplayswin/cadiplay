@@ -154,7 +154,7 @@ export default function PortalSettings({ settings, onChange }) {
                   </label>
                   <label className="min-w-0">
                     <CellLabel>CPA</CellLabel>
-                    <UnitInput unit="₹" min="0" value={tier.cpa ?? 0} onChange={(e) => setTier(i, 'cpa', Number(e.target.value))} aria-label={`Tier ${i + 1} CPA`} />
+                    <UnitInput unit="USDT" min="0" value={tier.cpa ?? 0} onChange={(e) => setTier(i, 'cpa', Number(e.target.value))} aria-label={`Tier ${i + 1} CPA`} />
                   </label>
                   <label className="col-span-3 min-w-0 md:col-span-1">
                     <CellLabel>Perks (shown to partners)</CellLabel>

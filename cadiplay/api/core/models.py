@@ -103,7 +103,7 @@ class UserSetting(models.Model):
     demo_expires_at = models.DateTimeField(null=True, blank=True)
     website_language = models.CharField(max_length=10, default='en')
     communication_language = models.CharField(max_length=10, default='en')
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     registration_path = models.CharField(
         max_length=10, choices=RegistrationPath.choices, default=RegistrationPath.DIRECT
     )
@@ -137,7 +137,7 @@ class Wallet(models.Model):
     # cleared by net gameplay before the user can withdraw. Updated by game
     # callback settlement; see core/game_services.py.
     wagering_balance = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -166,7 +166,7 @@ class Transaction(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, db_column='user_id')
     type = models.CharField(max_length=20, choices=TxType.choices)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     payment_method = models.CharField(max_length=50, null=True, blank=True)
     # The PSP that handled the payment, its own id for it, and any decline text.
@@ -177,6 +177,12 @@ class Transaction(models.Model):
     # Screenshot the player uploaded as proof of a manual payment. Reviewed by
     # an admin before the deposit is confirmed and credited.
     payment_proof_url = models.CharField(max_length=500, null=True, blank=True)
+    # Rupee side of a UPI / bank request (core/currency.py): `amount` is always
+    # in the platform currency; these record what the player pays in, or is paid
+    # out, and the rate fixed when the request was made. NULL on crypto rows.
+    fiat_amount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    fiat_currency = models.CharField(max_length=10, null=True, blank=True)
+    exchange_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     notes = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -419,7 +425,7 @@ class GameSession(models.Model):
     game_name = models.CharField(max_length=150)
     member_account = models.CharField(max_length=100, db_index=True)
     launch_url = models.TextField(null=True, blank=True)
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     # Accumulated settlement totals across all rounds in this session.
     total_bet = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     total_win = models.DecimalField(max_digits=20, decimal_places=2, default=0)
@@ -490,7 +496,7 @@ class GameRound(models.Model):
     balance_after = models.DecimalField(
         max_digits=20, decimal_places=2, null=True, blank=True
     )
-    currency = models.CharField(max_length=10, default='INR')
+    currency = models.CharField(max_length=10, default='USDT')
     provider_timestamp = models.CharField(max_length=50, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

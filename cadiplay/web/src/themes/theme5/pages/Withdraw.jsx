@@ -6,15 +6,17 @@
 // (/api/v1/wallet/bank-accounts), then picks it, edits it or adds another
 // here, and the request names it by id (bankAccountId). UPI and crypto
 // details are still typed in for each request.
+//
+// Amounts are in USDT (the platform currency). UPI and bank payouts are sent
+// in rupees: the page shows "You receive ₹X" at the current rate, and the API
+// freezes that figure and rate on the request. Limits come from /api/v1/currency.
 
 import { useCallback, useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { api } from '@/services/api';
+import { useCurrency } from '@/hooks/useCurrency';
+import { formatFiat, formatMoney, toFiat } from '@/lib/money';
 import { T5Card, t5Input, t5Select, t5BtnPrimary, t5BtnOutline, T5FormPage } from '../components/ui';
-
-// Kept in step with services.UPI_DAILY_WITHDRAWAL_LIMIT — the API enforces it
-// (across all of today's UPI requests); this only warns before submitting.
-const UPI_DAILY_LIMIT = 5000;
 
 // Typed-in payout details for the methods without saved accounts. Kept in step
 // with services.WITHDRAWAL_DESTINATION_FIELDS on the API side.
@@ -212,6 +214,9 @@ export default function Theme5Withdraw() {
     loadAccounts();
   }, [loadAccounts]);
 
+  // Minimum and the UPI daily cap (USDT) and the USDT→INR rate. The API enforces
+  // the cap across all of today's UPI requests; this only warns before submitting.
+  const currency = useCurrency();
   const numAmount = parseFloat(amount) || 0;
   // Only real money is withdrawable — `available` excludes the bonus balance,
   // which has to clear its wagering requirement first.
@@ -219,8 +224,11 @@ export default function Theme5Withdraw() {
   // One request at a time: the API refuses a new one until the admin approves
   // or rejects the open request, so the form stays locked until then.
   const hasPending = Boolean(wallet?.hasPendingWithdrawal);
-  const overUpiLimit = method === 'upi' && numAmount > UPI_DAILY_LIMIT;
+  const overUpiLimit = method === 'upi' && numAmount > currency.upiDailyWithdrawalLimit;
   const isBank = method === 'bank_transfer';
+  const belowMinimum = numAmount > 0 && numAmount < currency.minWithdrawal;
+  // Rupees the player receives on UPI / bank (crypto is paid out in USDT).
+  const fiatOut = method !== 'crypto' && numAmount > 0 ? toFiat(numAmount, currency.rate) : null;
 
   // With nothing saved yet the form is simply open: there is nothing to pick.
   const accountFormOpen = editing !== null || accounts?.length === 0;
@@ -316,7 +324,7 @@ export default function Theme5Withdraw() {
   return (
     <T5FormPage
       title="Withdraw"
-      subtitle={wallet ? `Withdrawable: ₹${withdrawable.toLocaleString('en-IN')}` : undefined}
+      subtitle={wallet ? `Withdrawable: ${formatMoney(withdrawable)}` : undefined}
       tabs={[
         { label: 'Deposit', href: '/deposit' },
         { label: 'Withdrawals', href: '/withdraw', active: true },
@@ -334,19 +342,32 @@ export default function Theme5Withdraw() {
         {wallet?.bonus > 0 ? (
           <div className="mb-4">
             <Notice tone="amber">
-              Your ₹{Number(wallet.bonus).toLocaleString('en-IN')} bonus balance can be
+              Your {formatMoney(wallet.bonus)} bonus balance can be
               played with but not withdrawn. It becomes withdrawable once it meets its
               wagering requirement.
             </Notice>
           </div>
         ) : null}
+        <label className="text-sm text-[#64748b]">Amount ({currency.currency})</label>
         <input
           type="number"
+          min="0"
+          step="0.01"
+          inputMode="decimal"
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
-          placeholder="Amount"
-          className={`${t5Input} text-2xl`}
+          placeholder="0.00"
+          className={`${t5Input} mt-2 text-2xl`}
         />
+        <p className="mt-2 text-xs text-[#94a3b8]">
+          Minimum {formatMoney(currency.minWithdrawal, { trim: true })} · UPI &amp; bank are paid in
+          rupees at 1 {currency.currency} = {formatFiat(currency.rate, { trim: true })}
+        </p>
+        {belowMinimum ? (
+          <p className="mt-2 text-sm font-bold text-[#b45309]">
+            Minimum withdrawal is {formatMoney(currency.minWithdrawal, { trim: true })}.
+          </p>
+        ) : null}
       </T5Card>
 
       <select
@@ -365,8 +386,11 @@ export default function Theme5Withdraw() {
       <T5Card className="mt-4 space-y-3 p-5">
         {overUpiLimit && (
           <Notice>
-            Only ₹{UPI_DAILY_LIMIT.toLocaleString('en-IN')} is allowed per day on UPI
-            withdrawals. Enter a smaller amount or choose Bank Transfer.
+            {`Only ${formatMoney(currency.upiDailyWithdrawalLimit, { trim: true })} (${formatFiat(
+              toFiat(currency.upiDailyWithdrawalLimit, currency.rate),
+              { trim: true },
+            )}) is allowed per day on UPI withdrawals.`}{' '}
+            Enter a smaller amount or choose Bank Transfer.
           </Notice>
         )}
         {method === 'upi' && (
@@ -469,10 +493,29 @@ export default function Theme5Withdraw() {
         )}
       </T5Card>
 
+      {fiatOut !== null && !belowMinimum && !overUpiLimit ? (
+        <T5Card className="mt-4 p-5">
+          <p className="text-sm font-black text-[#1d4ed8]">
+            You receive {formatFiat(fiatOut)} for {formatMoney(numAmount)}
+          </p>
+          <p className="mt-0.5 text-xs text-[#64748b]">
+            Rate 1 {currency.currency} = {formatFiat(currency.rate, { trim: true })}, fixed when you
+            submit the request.
+          </p>
+        </T5Card>
+      ) : null}
+
       <button
         type="button"
         onClick={submit}
-        disabled={loading || hasPending || numAmount < 500 || overUpiLimit || !destinationReady}
+        disabled={
+          loading ||
+          hasPending ||
+          numAmount <= 0 ||
+          belowMinimum ||
+          overUpiLimit ||
+          !destinationReady
+        }
         className={`${t5BtnPrimary} mt-4 w-full`}
       >
         {hasPending ? 'Withdrawal Pending Approval' : 'Request Withdrawal'}

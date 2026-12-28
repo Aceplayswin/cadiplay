@@ -204,7 +204,7 @@ export function CardFormFields({ form, setForm, noun, imageId, imagePlaceholder,
             <Input
               value={form.title}
               onChange={(e) => set({ title: e.target.value })}
-              placeholder="e.g. 100% first deposit bonus up to ₹20,000"
+              placeholder="e.g. 100% first deposit bonus up to 200 USDT"
               maxLength={150}
             />
           </Field>
@@ -213,7 +213,7 @@ export function CardFormFields({ form, setForm, noun, imageId, imagePlaceholder,
               rows={3}
               value={form.description}
               onChange={(e) => set({ description: e.target.value })}
-              placeholder="e.g. Double your first deposit. Minimum deposit ₹500, 10x wagering."
+              placeholder="e.g. Double your first deposit. Minimum deposit 5 USDT, 10x wagering."
             />
           </Field>
         </>

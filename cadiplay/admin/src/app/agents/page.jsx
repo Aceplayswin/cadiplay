@@ -382,7 +382,7 @@ export default function AgentListPage() {
             </div>
           )}
 
-          <Field label="Amount (₹)" hint="Negative to claw back · from the platform, not an upline">
+          <Field label="Amount (USDT)" hint="Negative to claw back · from the platform, not an upline">
             <Input
               type="number"
               step="0.01"

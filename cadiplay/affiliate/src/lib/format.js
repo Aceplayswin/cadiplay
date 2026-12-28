@@ -1,8 +1,21 @@
 // Shared formatting. Mirrors dollara/admin's helpers so the two consoles read
-// identically — the affiliate programme is INR like the rest of the platform.
+// identically — the affiliate programme is in USDT like the rest of the platform.
 
+export const CURRENCY = 'USDT';
+
+/** "1,250.5 USDT". Named `inr` for the many existing call sites; same as `usdt`. */
 export function inr(value) {
+  return `${Number(value || 0).toLocaleString('en-US', {
+    maximumFractionDigits: 2,
+  })} ${CURRENCY}`;
+}
+
+export const usdt = inr;
+
+/** "₹1,250.00" — the rupee side of a bank / UPI payout, at the rate it was requested at. */
+export function fiatInr(value) {
   return `₹${Number(value || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
 }

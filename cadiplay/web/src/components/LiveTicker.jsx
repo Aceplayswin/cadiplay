@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useBigWins } from '@/components/BigWins';
+import { formatMoney } from '@/lib/money';
 
 export function LiveTicker() {
   // Real settled wins from the API (names masked server-side), topped up by any
@@ -71,11 +72,11 @@ function TickerSection({ title, items, highlight }) {
           <li
             key={`${item.username}-${i}`}
             className={`rounded-lg bg-panel/50 px-2 py-1.5 text-xs ${
-              highlight && item.amount >= 10000 ? 'animate-pulse-glow border border-brand-500/30' : ''
+              highlight && item.amount >= 100 ? 'animate-pulse-glow border border-brand-500/30' : ''
             }`}
           >
             <span className="text-app-fg/80">{item.username}</span>
-            <span className="ml-1 text-green-400">₹{item.amount.toLocaleString('en-IN')}</span>
+            <span className="ml-1 text-green-400">{formatMoney(item.amount, { trim: true })}</span>
             <span className="block text-muted/80">{item.timestamp}</span>
           </li>
         ))}

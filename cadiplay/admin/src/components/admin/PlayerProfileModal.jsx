@@ -78,10 +78,10 @@ const reportDate = (s) => {
 };
 
 const reportMoney = (n) =>
-  `₹${Number(n || 0).toLocaleString('en-IN', {
+  `${Number(n || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  })} USDT`;
 
 /** Player-facing result. Open/pending stakes have no settlement yet, even when
  *  the stored profit is still zero. */

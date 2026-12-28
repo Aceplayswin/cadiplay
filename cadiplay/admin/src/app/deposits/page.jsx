@@ -257,7 +257,7 @@ export default function AdminDepositsPage() {
     {
       key: 'amount',
       label: 'Amount',
-      // A manual deduction shows as −₹, in red.
+      // A manual deduction shows as −, in red; UPI/bank rows also show the rupees.
       render: (r) => <CashierAmount row={r} />,
       sortValue: (r) => Number(r.signed_amount ?? r.amount) || 0,
       // Totals live in the full-width bar under the table (summaryBar).

@@ -113,8 +113,8 @@ export default function GlobalSettingsPage() {
           cells={[
             { label: 'Default deal', value: TYPE_LABEL[settings.default_commission_type] || settings.default_commission_type || '—' },
             { label: 'Rev share', value: `${num(settings.default_commission_rate)}%`, tone: 'text-emerald-400' },
-            { label: 'CPA', value: `₹${num(settings.default_cpa_amount)}`, tone: 'text-emerald-400' },
-            { label: 'Min payout', value: `₹${num(settings.min_payout_threshold)}`, tone: 'text-indigo-300' },
+            { label: 'CPA', value: `${num(settings.default_cpa_amount)} USDT`, tone: 'text-emerald-400' },
+            { label: 'Min payout', value: `${num(settings.min_payout_threshold)} USDT`, tone: 'text-indigo-300' },
             { label: 'Payout cycle', value: CYCLE_LABEL[settings.payout_cycle] || settings.payout_cycle || '—' },
             { label: 'Auto-approve', value: settings.auto_approve_days ? `${num(settings.auto_approve_days)} days` : 'Off', tone: settings.auto_approve_days ? 'text-amber-300' : undefined },
           ]}
@@ -151,7 +151,7 @@ export default function GlobalSettingsPage() {
               <UnitInput unit="%" {...numberProps('default_commission_rate')} />
             </Field>
             <Field label="CPA amount">
-              <UnitInput unit="₹" {...numberProps('default_cpa_amount')} />
+              <UnitInput unit="USDT" {...numberProps('default_cpa_amount')} />
             </Field>
           </div>
 
@@ -161,7 +161,7 @@ export default function GlobalSettingsPage() {
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <Field label="Minimum deposit">
                 <UnitInput
-                  unit="₹"
+                  unit="USDT"
                   min="0"
                   value={settings.default_min_deposit ?? 4000}
                   onChange={(e) => handleChange('default_min_deposit', Number(e.target.value))}
@@ -227,7 +227,7 @@ export default function GlobalSettingsPage() {
           <SettingCard id="payout" icon={DollarSign} title="Payout rules" tone="emerald">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <Field label="Min payout threshold">
-                <UnitInput unit="₹" {...numberProps('min_payout_threshold')} />
+                <UnitInput unit="USDT" {...numberProps('min_payout_threshold')} />
               </Field>
               <Field label="Allowed payout cycle">
                 <Select
@@ -243,7 +243,7 @@ export default function GlobalSettingsPage() {
                 <UnitInput unit="days" {...numberProps('auto_approve_days', { min: '0' })} />
               </Field>
               <Field label="Min first deposit for CPA">
-                <UnitInput unit="₹" {...numberProps('cpa_min_deposit', { min: '0' })} />
+                <UnitInput unit="USDT" {...numberProps('cpa_min_deposit', { min: '0' })} />
               </Field>
             </div>
           </SettingCard>

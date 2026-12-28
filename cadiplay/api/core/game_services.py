@@ -27,6 +27,7 @@ from django.db import IntegrityError
 from django.utils import timezone
 
 from core import bonus_services, game_logging
+from core.currency import CURRENCY
 from core.game_schemas import (
     LOST,
     VOID,
@@ -85,15 +86,59 @@ def _new_session_uid() -> str:
 def _launch_currency(game: Game, wallet: Wallet) -> str:
     """Wire currency for provider game authentication.
 
-    TaDa fishing games currently reject INR while TaDa slots accept the normal
-    account currency. Restrict the override to Fish Game catalogue entries so
-    every other provider and TaDa product keeps its existing currency.
+    The whole platform runs on one currency (settings.PLATFORM_CURRENCY, USDT),
+    so every launch sends ``GAME_PROVIDER['CURRENCY_CODE']`` (that, unless
+    GAME_CURRENCY_CODE overrides it for a provider that names it differently),
+    and the credit_amount sent with it is the wallet's USDT balance.
+
+    TaDa fishing games only take their own currency (USD) while TaDa slots
+    accept the normal one. Restrict the override to Fish Game catalogue entries
+    so every other provider and TaDa product keeps the platform currency.
     """
     provider_slug = (getattr(getattr(game, 'provider', None), 'slug', '') or '')
     game_type = (game.game_type or '').strip().lower()
     if provider_slug in ('tada-gaming', 'tadagaming') and 'fish' in game_type:
         return settings.TADA_FISHING_CURRENCY_CODE
-    return wallet.currency
+    return (settings.GAME_PROVIDER.get('CURRENCY_CODE') or wallet.currency or CURRENCY).upper()
+
+
+# Currencies worth the same as the key, one for one. A vendor line that refuses
+# the first is launched in the second with the amounts unchanged. Only add a
+# pair that is truly at par: nothing converts amounts here or in the callbacks.
+_PAR_FALLBACK_CURRENCY = {'USDT': 'USD'}
+
+
+def _request_launch(launch_currency: str, **kwargs) -> tuple[str, str]:
+    """Ask for a launch URL, returning it with the currency it was opened in.
+
+    Not every vendor line takes USDT. When the aggregator refuses the launch
+    for that reason, it is retried once in the currency at par with it.
+    """
+    try:
+        return game_provider.request_launch_url(
+            currency_code=launch_currency, **kwargs
+        ), launch_currency
+    except game_provider.ProviderError as exc:
+        fallback = _PAR_FALLBACK_CURRENCY.get(launch_currency)
+        if not fallback or exc.code not in game_provider.CURRENCY_UNSUPPORTED_CODES:
+            raise
+    return game_provider.request_launch_url(
+        currency_code=fallback, **kwargs
+    ), fallback
+
+
+def _accepted_callback_currencies() -> set[str]:
+    """Currencies a bet/win callback may carry. Anything else is refused: its
+    amounts are not in the units the wallet holds (an INR round settled into a
+    USDT wallet would be out by 100x)."""
+    return {
+        c.strip().upper() for c in (
+            CURRENCY,
+            settings.GAME_PROVIDER.get('CURRENCY_CODE') or '',
+            settings.TADA_FISHING_CURRENCY_CODE or '',
+            _PAR_FALLBACK_CURRENCY.get(CURRENCY, ''),
+        ) if c and c.strip()
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -158,11 +203,11 @@ def launch_game(user_id: int, body: dict) -> dict:
 
         launch_currency = _launch_currency(game, wallet)
         try:
-            launch_url = game_provider.request_launch_url(
+            launch_url, launch_currency = _request_launch(
+                launch_currency,
                 user_id=user_id,
                 game_uid=req.game_uid,
                 credit_amount=f'{available:.2f}',
-                currency_code=launch_currency,
                 language=req.language,
                 platform=req.platform,
                 overrides=overrides,
@@ -175,7 +220,9 @@ def launch_game(user_id: int, body: dict) -> dict:
             detail = f'{provider_name}: {exc}' if provider_name else str(exc)
             raise GameError('server_error', detail) from exc
 
-        member_account = game_provider.build_member_account(user_id, overrides)
+        member_account = game_provider.build_member_account(
+            user_id, overrides, launch_currency,
+        )
         game_name = req.game_name or game.name
 
         with tenant_atomic():
@@ -362,6 +409,21 @@ def _settle_callback(
         )
         game_logging.rejected(cb.serial_number, cb.member_account, cb.game_uid, reason)
         raise GameError('auth_error', 'Unknown member_account')
+
+    # 2b. Currency. The provider echoes the currency the session was launched
+    #     in; a different one (e.g. an INR round opened before the switch to
+    #     USDT) must not move a USDT balance. Refused with code 1 so the
+    #     aggregator retries/alerts and an operator can settle it by hand.
+    callback_currency = (cb.currency_code or '').strip().upper()
+    if callback_currency and callback_currency not in _accepted_callback_currencies():
+        reason = f'Currency mismatch: callback is {callback_currency}, platform is {CURRENCY}'
+        CallbackLogRepository.record(
+            serial_number=cb.serial_number, member_account=cb.member_account,
+            game_uid=cb.game_uid, raw_payload=raw_body, decrypted_payload=plain,
+            result='rejected', message=reason,
+        )
+        game_logging.rejected(cb.serial_number, cb.member_account, cb.game_uid, reason)
+        raise GameError('invalid_params', 'Currency mismatch')
 
     # 3. A sportsbook's final result for a bet slip. It is recognised from
     #    what the provider says (exchange_payout, bet_slip_settle, final

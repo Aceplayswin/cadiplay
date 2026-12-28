@@ -35,6 +35,7 @@ import { ThemeToggleButton } from '@/components/ThemeToggle';
 import { UserAuthActions } from '@/components/UserAuthActions';
 import { GetAppModal } from '@/components/GetAppModal';
 import { useAuthStore } from '@/store/auth';
+import { formatMoney } from '@/lib/money';
 
 const PRIMARY = [
   { label: 'Home', href: '/', icon: Home },
@@ -253,13 +254,13 @@ export function Header() {
                 !token
                   ? 'Sign in'
                   : heldForWithdrawal > 0
-                    ? `View wallet — ₹${Number(heldForWithdrawal).toLocaleString('en-IN')} on hold for a pending withdrawal`
+                    ? `View wallet — ${formatMoney(heldForWithdrawal)} on hold for a pending withdrawal`
                     : 'View wallet'
               }
             >
               <Wallet className="h-4 w-4 text-brand-400" />
               <span className="text-sm font-bold text-app-fg">
-                ₹{Number(balance).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {formatMoney(balance)}
               </span>
             </Link>
             <Link

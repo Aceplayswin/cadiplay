@@ -1585,7 +1585,7 @@ function CommissionForm({ data, onSave, onCancel, busy }) {
             />
           </Field>
 
-          <Field label="CPA amount (₹)">
+          <Field label="CPA amount (USDT)">
             <Input
               type="number"
               min="0"
@@ -1601,7 +1601,7 @@ function CommissionForm({ data, onSave, onCancel, busy }) {
             <Input type="number" min="0" max="100" step="0.5" value={terms.overrideRate} onChange={set('overrideRate')} />
           </Field>
 
-          <Field label="Payout threshold (₹)">
+          <Field label="Payout threshold (USDT)">
             <Input type="number" min="0" value={terms.payoutThreshold} onChange={set('payoutThreshold')} />
           </Field>
 
@@ -1659,7 +1659,7 @@ function CommissionForm({ data, onSave, onCancel, busy }) {
             </p>
           </div>
 
-          <Field label="Minimum deposit (₹)">
+          <Field label="Minimum deposit (USDT)">
             <Input type="number" min="0" value={terms.minDeposit} onChange={set('minDeposit')} />
           </Field>
 

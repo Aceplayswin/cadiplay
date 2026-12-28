@@ -9,7 +9,7 @@
 // is seeded, and how the Users tab creates a login.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, FlaskConical, Pencil, Plus, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Coins, Eye, EyeOff, FlaskConical, Pencil, Plus, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { adminApi, setAdminToken } from '@/services/adminApi';
 import {
   Button,
@@ -1012,6 +1012,7 @@ export function SettingsTabs({ tab, onChange, showAccess = true, showDemo = fals
   const items = [
     showAccess && { id: 'users', label: 'Users', icon: Users },
     showAccess && { id: 'roles', label: 'Roles', icon: ShieldCheck },
+    showAccess && { id: 'currency', label: 'Currency', icon: Coins },
     showDemo && { id: 'demo', label: 'Demo', icon: FlaskConical },
   ].filter(Boolean);
   return (

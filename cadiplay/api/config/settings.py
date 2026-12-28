@@ -5,14 +5,19 @@ from corsheaders.defaults import default_headers
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / '.env')
+# `runserver` reloads in a child process (RUN_MAIN=true) that inherits the
+# environment the parent read from .env when it first started. Without
+# override, an edited .env never reached the reloaded server: it kept the old
+# values (e.g. a stale GAME_SERVER_URL) until runserver was fully restarted.
+# Production (uvicorn, no RUN_MAIN) keeps the normal rule: real environment
+# variables win over the file.
+load_dotenv(BASE_DIR / '.env', override=os.environ.get('RUN_MAIN') == 'true')
 
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', os.getenv('JWT_SECRET', 'dev-secret-change-in-production'))
 DEBUG = os.getenv('NODE_ENV', 'development') == 'development'
 ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
 
 INSTALLED_APPS = [
-    'daphne',
     'django.contrib.staticfiles',
     'corsheaders',
     'rest_framework',
@@ -382,7 +387,25 @@ REST_FRAMEWORK = {
 JWT_SECRET = os.getenv('JWT_SECRET', 'dev-secret-change-in-production')
 JWT_REFRESH_SECRET = os.getenv('JWT_REFRESH_SECRET', 'dev-refresh-secret')
 JWT_EXPIRY_DAYS = 7
-WELCOME_BONUS = float(os.getenv('WELCOME_BONUS', '100'))
+
+# --- Platform currency ---
+# Every balance, ledger row, limit, bonus, commission and credit line is held in
+# this one currency (see core/currency.py and the repo-root currency.md). UPI
+# and bank transfers still move rupees: those cashier rows also record the INR
+# figure and the rate used, at USDT_INR_RATE (an admin can override it at
+# runtime through the `usdt_inr_rate` platform setting).
+PLATFORM_CURRENCY = os.getenv('PLATFORM_CURRENCY', 'USDT').strip().upper() or 'USDT'
+FIAT_CURRENCY = 'INR'
+USDT_INR_RATE = os.getenv('USDT_INR_RATE', '100')
+# Cashier limits in PLATFORM_CURRENCY (strings, read as Decimal). Each can be
+# overridden at runtime through the platform setting of the same lower-case name.
+MIN_DEPOSIT = os.getenv('MIN_DEPOSIT', '1')
+MIN_WITHDRAWAL = os.getenv('MIN_WITHDRAWAL', '5')
+# Most a player may withdraw over UPI in one IST day (50 USDT = ₹5,000 at 100).
+UPI_DAILY_WITHDRAWAL_LIMIT = os.getenv('UPI_DAILY_WITHDRAWAL_LIMIT', '50')
+DEPOSIT_QUICK_AMOUNTS = os.getenv('DEPOSIT_QUICK_AMOUNTS', '5,10,25,50,100')
+
+WELCOME_BONUS = float(os.getenv('WELCOME_BONUS', '1'))
 DEMO_SESSION_MINUTES = 30
 API_PORT = int(os.getenv('PORT', '5000'))
 
@@ -420,7 +443,9 @@ GAME_PROVIDER = {
     # legacy registered path) and reverse-proxied/aliased to games_callback.
     'CALLBACK_PATH': os.getenv('GAME_CALLBACK_PATH', '/api/v1/games/callback'),
     'HOME_URL': os.getenv('GAME_HOME_URL', 'http://localhost:3000'),
-    'CURRENCY_CODE': os.getenv('GAME_CURRENCY_CODE', 'INR'),
+    # Wire currency sent to the aggregator. It must be the platform currency:
+    # wallets are held in it, so bet/win amounts come back in the same units.
+    'CURRENCY_CODE': os.getenv('GAME_CURRENCY_CODE', PLATFORM_CURRENCY),
     'DEFAULT_LANGUAGE': os.getenv('GAME_DEFAULT_LANGUAGE', 'en'),
     'HTTP_TIMEOUT': int(os.getenv('GAME_HTTP_TIMEOUT', '15')),
 }
@@ -437,11 +462,15 @@ GAME_DEMO_PROVIDER = {
 }
 # Minimum main-wallet balance required to launch a game (currency units, string
 # so the service layer can build a Decimal without float rounding).
-GAME_MIN_LAUNCH_BALANCE = os.getenv('GAME_MIN_LAUNCH_BALANCE', '100')
-# TaDa's fishing products reject INR at game authentication even though the
-# surrounding aggregator account is INR. Keep the wire currency provider-
-# specific; amounts remain in the platform's single-wallet units.
+GAME_MIN_LAUNCH_BALANCE = os.getenv('GAME_MIN_LAUNCH_BALANCE', '1')
+# TaDa's fishing products have their own wire currency (USD, which is at par
+# with USDT). Keep it provider-specific; amounts remain in the platform's
+# single-wallet units.
 TADA_FISHING_CURRENCY_CODE = os.getenv('TADA_FISHING_CURRENCY_CODE', 'USD')
+# User-Agent for calls to the aggregator (blank = a normal browser string; see
+# services/game_provider.py). Some aggregator WAFs 403 the python-requests default.
+GAME_HTTP_USER_AGENT = os.getenv('GAME_HTTP_USER_AGENT', '').strip()
+
 # Set to 1 to skip the real aggregator and serve a local mock game frame.
 GAME_MOCK_LAUNCH = os.getenv('GAME_MOCK_LAUNCH', '').lower() in ('1', 'true', 'yes')
 # Launch endpoint path on the aggregator (default matches legacy /game/v1).

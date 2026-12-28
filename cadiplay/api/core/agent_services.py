@@ -41,6 +41,7 @@ from core.models import (Game, GameRound, PlatformSetting, Transaction, User,
 from core.repositories import sports_category_slugs
 from core.services import _check_password, hash_password
 from tenants.state import get_current_tenant_id, tenant_atomic
+from core.currency import CURRENCY
 
 logger = logging.getLogger('agent')
 
@@ -75,7 +76,7 @@ DEFAULT_PROGRAM_SETTINGS = {
     'min_partnership': 0,
     'max_partnership': 100,
     'review_hours': 24,
-    'currency': 'INR',
+    'currency': CURRENCY,
 }
 
 MONEY = DecimalField(max_digits=20, decimal_places=2)
@@ -1621,6 +1622,8 @@ def get_program_settings() -> dict:
                 value = {}
         if isinstance(value, dict):
             merged.update(value)
+    # One currency platform-wide: a stored 'INR' from an older seed is stale.
+    merged['currency'] = CURRENCY
     return merged
 
 

@@ -400,7 +400,7 @@ export default function AdminProvidersPage() {
                   <Input value={form.player_prefix} onChange={set('player_prefix')} placeholder="LOTTO_" />
                 </Field>
                 <Field label="Currency">
-                  <Input value={form.currency_code} onChange={set('currency_code')} placeholder="INR" />
+                  <Input value={form.currency_code} onChange={set('currency_code')} placeholder="USDT" />
                 </Field>
                 <p className="text-[11px] text-slate-500 sm:col-span-2">Blank fields fall back to the platform configuration.</p>
               </div>

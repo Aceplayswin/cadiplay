@@ -1,11 +1,16 @@
-// Same formats as the other panels. The programme is in INR.
+// Same formats as the other panels. The programme is in USDT.
 
-/** Whole rupees stay whole. Anything else shows both decimals: ₹48,250.50, not ₹48,250.5. */
+export const CURRENCY = 'USDT';
+
+/** Whole amounts stay whole. Anything else shows both decimals: 482.50 USDT, not 482.5 USDT.
+ *  Named `inr` for the existing call sites; same as `usdt`. */
 export function inr(value) {
   const amount = Number(value || 0);
   const digits = Number.isInteger(amount) ? 0 : 2;
-  return `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  return `${amount.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${CURRENCY}`;
 }
+
+export const usdt = inr;
 
 export function num(value) {
   return Number(value || 0).toLocaleString('en-IN');

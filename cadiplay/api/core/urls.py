@@ -15,6 +15,8 @@ urlpatterns = [
     path('app/apk', views.app_download_redirect),
     # Social / support links (footer, floating WhatsApp)
     path('social-links', views.social_links),
+    # Platform currency, USDT→INR rate and cashier limits (public)
+    path('currency', views.currency_config),
     # Wallet
     path('wallet', views.wallet_get),
     path('wallet/breakdown', views.wallet_breakdown),
@@ -111,6 +113,7 @@ urlpatterns = [
     path('admin/faqs', views.admin_faqs),
     path('admin/faqs/create', views.admin_faqs_create),
     path('admin/faqs/<int:faq_id>', views.admin_faqs_update),
+    path('admin/currency', views.admin_currency),
     path('admin/settings', views.admin_settings),
     path('admin/settings/<str:setting_key>', views.admin_settings_update),
     # Bet history (all players) + per-session round drill-down

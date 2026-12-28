@@ -14,6 +14,7 @@ import { useRouter } from 'next/navigation';
 import { api } from '@/services/api';
 import { useAuthStore } from '@/store/auth';
 import { formatDateTime as formatDate } from '@/lib/datetime';
+import { formatFiat, formatMoney } from '@/lib/money';
 import { T5Card } from '../components/ui';
 import {
   CREDIT_TYPES,
@@ -25,7 +26,7 @@ import {
   summarise,
 } from '@/lib/transactions';
 
-const inr = (n) => `₹${Number(n ?? 0).toLocaleString('en-IN')}`;
+const usdt = (n) => formatMoney(n);
 
 export default function Theme5Transactions() {
   const router = useRouter();
@@ -204,7 +205,12 @@ function AmountCell({ tx }) {
   return (
     <span className={`font-black tabular-nums ${tone}`}>
       {credit ? '+' : '−'}
-      {inr(Math.abs(Number(tx.amount ?? 0)))}
+      {usdt(Math.abs(Number(tx.amount ?? 0)))}
+      {tx.fiat_amount != null ? (
+        <span className="block text-[0.7rem] font-semibold text-[var(--t5-muted)]">
+          {formatFiat(tx.fiat_amount)}
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -240,7 +246,7 @@ function Summary({ label, value, tone, hint }) {
       <p className="text-[0.6rem] font-black uppercase tracking-wide text-[var(--t5-muted)]">
         {label}
       </p>
-      <p className={`mt-1 font-display text-lg font-black tabular-nums ${color}`}>{inr(value)}</p>
+      <p className={`mt-1 font-display text-lg font-black tabular-nums ${color}`}>{usdt(value)}</p>
       {hint && <p className="mt-0.5 text-[0.65rem] text-[var(--t5-muted)]">{hint}</p>}
     </T5Card>
   );

@@ -10,8 +10,8 @@ player activity into ledger entries. Three kinds of money come out of it:
   deposit;
 * **override** — the parent (level 2) cut of a sub-affiliate's earnings. It is
   taken out of the level-1 amount, not paid on top:
-  - rev-share: NGR ₹100 at 30% → ₹30; 5% override → parent ₹1.50 / child ₹28.50
-  - CPA: first deposit only, fixed bounty ₹100; 5% override → parent ₹5 / child ₹95
+  - rev-share: NGR 100 USDT at 30% → 30; 5% override → parent 1.50 / child 28.50
+  - CPA: first deposit only, fixed bounty 100 USDT; 5% override → parent 5 / child 95
 
 Three decisions here matter more than the rest:
 
@@ -61,10 +61,11 @@ from core.affiliate_models import (Affiliate, AffiliateClick,
 from core.affiliate_ngr import allocate, day_start, pct, period_bounds
 from core.affiliate_services import (ZERO, get_program_settings, money,
                                      commission_rate_for, cpa_amount_for,
-                                     override_rate_for, notify, inr,
+                                     override_rate_for, notify, money_label,
                                      qualification_required,
                                      ensure_referrals_qualified)
 from tenants.state import tenant_atomic
+from core.currency import CURRENCY
 
 logger = logging.getLogger('affiliate')
 
@@ -102,7 +103,7 @@ def _dedupe_key(entry_type: str, period: date, referral_id=None,
 
 def _write_entry(*, affiliate_id, entry_type, base_kind, base_amount, rate, amount,
                  period, referral_id=None, source_affiliate_id=None, run_id=None,
-                 currency='INR', dry_run=False, pool: str | None = None) -> str:
+                 currency=CURRENCY, dry_run=False, pool: str | None = None) -> str:
     """Insert or update one ledger entry. Returns 'written', 'skipped' or 'noop'.
 
     The three-way branch is the whole safety story:
@@ -351,7 +352,7 @@ def _post_parent_cuts(affiliate, period: Period, cuts: list, remaining, run_id,
             continue
         row = _write_period_row(rows.get(key), dry_run=dry_run, create={
             'affiliate_id': parent.id, 'source_affiliate_id': affiliate.id,
-            'entry_type': L.EntryType.OVERRIDE, 'currency': parent.currency or 'INR',
+            'entry_type': L.EntryType.OVERRIDE, 'currency': parent.currency or CURRENCY,
             'period_start': period.start, 'dedupe_key': key,
         }, update={
             'base_kind': L.BaseKind.NETWORK_COMMISSION, 'base_amount': money(remaining),
@@ -464,7 +465,7 @@ def _process_revenue_share(affiliate, players, period: Period, settings, run_id,
             row = _write_period_row(existing, dry_run=dry_run, create={
                 'affiliate_id': affiliate.id, 'referral_id': referral_id,
                 'entry_type': L.EntryType.REVENUE_SHARE,
-                'currency': affiliate.currency or 'INR',
+                'currency': affiliate.currency or CURRENCY,
                 'period_start': period.start, 'dedupe_key': key,
             }, update={
                 'base_kind': base_kind, 'base_amount': base, 'rate': money(rate),
@@ -575,7 +576,7 @@ def _process_cpa(affiliate, referrals, period, start, end, settings, run_id,
             base_kind=AffiliateCommissionLedger.BaseKind.FTD,
             base_amount=referral.first_deposit_amount, rate=ZERO, amount=bounty,
             period=entry_period, referral_id=referral.id, run_id=run_id,
-            currency=affiliate.currency or 'INR', dry_run=dry_run,
+            currency=affiliate.currency or CURRENCY, dry_run=dry_run,
         )
         if result == 'written':
             written += 1
@@ -780,7 +781,7 @@ def _process_override_pool(affiliate, period, settings, run_id, dry_run, *,
                 base_kind=override_base_kind,
                 base_amount=base, rate=rate, amount=amount, period=period,
                 source_affiliate_id=affiliate.id, run_id=run_id,
-                currency=parent.currency or 'INR', dry_run=dry_run,
+                currency=parent.currency or CURRENCY, dry_run=dry_run,
                 pool=pool,
             )
             if result == 'written':
@@ -809,8 +810,8 @@ def _process_override_pool(affiliate, period, settings, run_id, dry_run, *,
 def _process_overrides(period, settings, run_id, dry_run) -> tuple[int, int, Decimal]:
     """Parent (level 2+) cuts of each sub-affiliate's CPA pool for one day.
 
-    Taken *out of* level 1: first deposit only, fixed ₹100 bounty; 5% override
-    → ₹5 / ₹95. The revenue-share cut is worked out with the revenue share
+    Taken *out of* level 1: first deposit only, fixed 100 USDT bounty; 5% override
+    → 5 / 95. The revenue-share cut is worked out with the revenue share
     itself, per commission period (``_process_revenue_share``).
 
     Overrides are never calculated on other overrides, so a deep chain cannot
@@ -1227,7 +1228,7 @@ def _notify_new_commission(start: date, end: date, run_id) -> None:
         if not row['total']:
             continue
         notify(row['affiliate_id'], 'commission', 'Commission calculated',
-               f'{row["n"]} entries totalling {inr(row["total"])}, worked out through '
+               f'{row["n"]} entries totalling {money_label(row["total"])}, worked out through '
                f'{end.isoformat()}. An open period shows its total so far.',
                {'run_id': run_id, 'amount': float(row['total'])})
 

@@ -12,7 +12,7 @@ import {
   surface,
 } from '../../app/(dashboard)/_components/DashboardSection';
 
-/** "₹500 CPA + 30% revenue share", from the deal when we have it, else /me. */
+/** "5 USDT CPA + 30% revenue share", from the deal when we have it, else /me. */
 function dealSummary(type, cpa, rate) {
   if (type === 'cpa') return `${inr(cpa)} CPA`;
   if (type === 'hybrid') return `${inr(cpa)} CPA + ${rate}% revenue share`;

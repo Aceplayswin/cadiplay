@@ -1473,7 +1473,9 @@ export function CashierCategoryBadge({ row }) {
   );
 }
 
-/** A cashier amount: a manual deduction reads as one (−₹500, in red). */
+/** A cashier amount: a manual deduction reads as one (−5 USDT, in red). A UPI /
+ *  bank / e-wallet request also shows the rupees the player pays or receives,
+ *  frozen at the rate of the day it was raised — what staff check and pay. */
 export function CashierAmount({ row, className = '' }) {
   const signed = Number(row?.signed_amount ?? row?.amount ?? 0);
   const deduction = !!row?.adjustment_category && signed < 0;
@@ -1485,6 +1487,15 @@ export function CashierAmount({ row, className = '' }) {
     >
       {deduction ? '−' : ''}
       {inr(Math.abs(signed))}
+      {row?.fiat_amount != null ? (
+        <span
+          className="block text-[11px] font-medium text-slate-400"
+          title={row.exchange_rate ? `1 USDT = ₹${row.exchange_rate}` : undefined}
+        >
+          {fiatInr(row.fiat_amount)}
+          {row.exchange_rate ? ` @ ₹${Number(row.exchange_rate)}` : ''}
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -2923,7 +2934,15 @@ export function useAdminData(fetcher, deps = []) {
   return { data, loading, error, reload, setData };
 }
 
-export const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN')}`;
+// Every amount is in the platform currency, USDT. The helper keeps its old
+// name (`inr`) so the console's many call sites did not all change.
+export const CURRENCY = 'USDT';
+export const inr = (n) =>
+  `${Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ${CURRENCY}`;
+export const usdt = inr;
+// The rupee side of a UPI / bank request.
+export const fiatInr = (n) =>
+  `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 // Dates are shown in full across the console — day, month, year and a
 // wall-clock time down to the second. Ops and finance reconcile against these
 // strings, and a stamp rounded to the minute loses the ordering of events that

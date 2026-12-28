@@ -61,6 +61,7 @@ from core.services import (
 )
 from core.demo_environment import player_scope
 from tenants.state import LIVE_DB_ALIAS, get_current_tenant_id, tenant_atomic
+from core.currency import CURRENCY
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +106,7 @@ def _serialize_user(u: User, wallet: Wallet | None = None, user_settings: UserSe
         'state': u.state,
         'signup_ip': u.signup_ip,
         'created_by': u.created_by,
-        'currency': prefs.currency if prefs else 'INR',
+        'currency': prefs.currency if prefs else CURRENCY,
         'account_status': u.account_status,
         'phone_verified': prefs.phone_verified if prefs else False,
         'fraud_score': prefs.fraud_score if prefs else 0,
@@ -378,6 +379,12 @@ def _serialize_transaction(t: Transaction, games: dict | None = None) -> dict:
         'type': t.type,
         'amount': float(t.amount),
         'currency': t.currency,
+        # Rupee side of a UPI / bank / e-wallet request and the rate it was
+        # priced at when the player raised it (None for crypto and game rows).
+        # Staff check or pay exactly this many rupees.
+        'fiat_amount': float(t.fiat_amount) if t.fiat_amount is not None else None,
+        'fiat_currency': t.fiat_currency,
+        'exchange_rate': float(t.exchange_rate) if t.exchange_rate is not None else None,
         'status': t.status,
         'payment_method': t.payment_method,
         # Real Money / Bonus Money for a manual wallet adjustment, else None.

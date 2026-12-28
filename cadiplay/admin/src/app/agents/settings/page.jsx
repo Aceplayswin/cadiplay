@@ -125,7 +125,7 @@ export default function AgentGlobalSettingsPage() {
           cols="sm:grid-cols-3 xl:grid-cols-6"
           cells={[
             { label: 'Default level', value: LEVEL_LABEL[settings.default_level] || settings.default_level || '—' },
-            { label: 'Opening credit', value: `₹${num(settings.default_opening_credit)}`, tone: 'text-indigo-300' },
+            { label: 'Opening credit', value: `${num(settings.default_opening_credit)} USDT`, tone: 'text-indigo-300' },
             { label: 'Partnership', value: `${num(settings.default_partnership)}%`, tone: 'text-emerald-400' },
             { label: 'Commission', value: `${num(settings.default_commission_rate)}%`, tone: 'text-emerald-400' },
             { label: 'Range', value: `${num(settings.min_partnership)}–${num(settings.max_partnership)}%` },
@@ -147,7 +147,7 @@ export default function AgentGlobalSettingsPage() {
               </Field>
               <Field label="Default opening credit">
                 <UnitInput
-                  unit="₹"
+                  unit="USDT"
                   min="0"
                   value={settings.default_opening_credit}
                   onChange={(e) => handleChange('default_opening_credit', Number(e.target.value))}

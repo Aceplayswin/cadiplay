@@ -557,7 +557,7 @@ export default function CommissionApprovalsPage() {
                 <Row label="Current amount"><span className="font-bold text-emerald-400">{inr(editing.amount)}</span></Row>
               </dl>
             </div>
-            <Field label="New amount (₹)">
+            <Field label="New amount (USDT)">
               <Input
                 type="number"
                 min="0"

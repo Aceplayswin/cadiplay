@@ -24,10 +24,10 @@ import {
 } from '@/components/admin/AdminShell';
 
 const money = (n) =>
-  `₹${Number(n || 0).toLocaleString('en-IN', {
+  `${Number(n || 0).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  })} USDT`;
 
 function Money({ value, tone = 'plain' }) {
   const amount = Number(value || 0);

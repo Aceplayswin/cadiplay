@@ -45,6 +45,8 @@ from tenants.state import (
     tenant_atomic,
     use_db,
 )
+from core import currency as currency_lib
+from core.currency import CURRENCY
 
 
 def _hash_password(password: str) -> str:
@@ -89,7 +91,7 @@ def get_user_settings(user: User) -> UserSetting | None:
 _EDITABLE_PREFERENCES = {
     'website_language',
     'communication_language',
-    'currency',
+    # 'currency' is not editable: the platform runs on one currency (USDT).
     'notifications_enabled',
     'marketing_opt_in',
 }
@@ -111,7 +113,7 @@ def _serialize_preferences(user: User, prefs: UserSetting | None) -> dict:
         'last_login_at': user.last_login_at.isoformat() if user.last_login_at else None,
         'website_language': prefs.website_language if prefs else 'en',
         'communication_language': prefs.communication_language if prefs else 'en',
-        'currency': prefs.currency if prefs else 'INR',
+        'currency': CURRENCY,
         'notifications_enabled': prefs.notifications_enabled if prefs else True,
         'marketing_opt_in': prefs.marketing_opt_in if prefs else False,
     }
@@ -338,10 +340,12 @@ def create_demo_session() -> dict:
         is_demo=True,
         demo_expires_at=expires_at,
     )
+    # Play money in USDT: the old ₹1,000 + ₹5,000 at 1 USDT = ₹100.
     Wallet.objects.create(
         user=user,
-        main_balance=Decimal('1000'),
-        bonus_balance=Decimal('5000'),
+        currency=CURRENCY,
+        main_balance=Decimal('10'),
+        bonus_balance=Decimal('50'),
     )
     token = sign_token(
         {'sub': user.id, 'role': User.Role.USER, 'type': 'demo'},
@@ -574,7 +578,7 @@ def _has_open_deposit(user_id: int) -> bool:
 
 def get_wallet(user_id: int) -> dict:
     _require_player(user_id)
-    wallet, _ = Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': 'INR'})
+    wallet, _ = Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': CURRENCY})
     main = float(wallet.main_balance)
     locked = float(wallet.locked_balance)
     bonus = float(wallet.bonus_balance)
@@ -775,11 +779,40 @@ def _assert_unique_deposit_reference(
         raise ValueError('This UTR / reference number has already been used')
 
 
+def _payment_method_type(code: str | None) -> str | None:
+    """The admin-configured type of a cashier method code (upi, bank, crypto…).
+
+    Older clients send the type itself (``upi``, ``bank_transfer``) rather than
+    a configured method's code, so an unknown code is returned as-is.
+    """
+    from core.backoffice_models import PaymentMethod
+
+    if not code:
+        return None
+    try:
+        method_type = (
+            PaymentMethod.objects.filter(code=code).values_list('method_type', flat=True).first()
+        )
+    except Exception:
+        method_type = None
+    return method_type or code
+
+
+def _fiat_fields(tx) -> dict:
+    """The rupee side of a cashier row for API responses (None for crypto)."""
+    return {
+        'currency': tx.currency,
+        'fiatAmount': float(tx.fiat_amount) if tx.fiat_amount is not None else None,
+        'fiatCurrency': tx.fiat_currency,
+        'exchangeRate': float(tx.exchange_rate) if tx.exchange_rate is not None else None,
+    }
+
+
 def create_deposit(
     user_id: int,
     amount: float,
     payment_method: str,
-    currency: str = 'INR',
+    currency: str | None = None,
     reference_number: str | None = None,
     payment_proof_url: str | None = None,
     *,
@@ -790,18 +823,28 @@ def create_deposit(
 ) -> dict:
     """Player action: request a deposit.
 
+    ``amount`` is always in the platform currency (USDT); ``currency`` is
+    accepted for older clients and ignored. For a UPI / bank / e-wallet method
+    the rupees the player must pay are worked out at the current rate and
+    stored on the row with that rate (core/currency.py), so the admin checks
+    exactly that many rupees and credits ``amount``.
+
     A player may have only one deposit awaiting review: a new request is
     refused until the admin approves or rejects the open one.
     """
     _require_player(user_id)
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         raise ValueError('Amount must be greater than zero')
+    minimum = currency_lib.limit('min_deposit')
+    if Decimal(str(amount)) < minimum:
+        raise ValueError(f'Minimum deposit is {currency_lib.money(minimum)}')
+    fiat = currency_lib.fiat_snapshot(amount, _payment_method_type(payment_method))
     # Checked before opening a transaction so a repeat click fails fast. The
     # locked re-check below is what actually serialises two requests at once.
     if _has_open_deposit(user_id):
         raise ValueError(PENDING_DEPOSIT_MESSAGE)
     reference_number = _normalize_deposit_reference(reference_number)
-    Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': currency})
+    Wallet.objects.get_or_create(user_id=user_id, defaults={'currency': CURRENCY})
     with tenant_atomic():
         # Re-check under the wallet row lock so two requests fired together
         # queue here — the second then sees the first's pending row.
@@ -814,12 +857,13 @@ def create_deposit(
             user_id=user_id,
             type=Transaction.TxType.DEPOSIT,
             amount=Decimal(str(amount)),
-            currency=currency,
+            currency=CURRENCY,
             status=Transaction.Status.PENDING,
             payment_method=payment_method,
             reference_number=reference_number,
             # Screenshot evidence for a manual payment, reviewed before crediting.
             payment_proof_url=(payment_proof_url or None),
+            **fiat,
         )
     # No balance change here — the deposit stays PENDING until the product admin
     # confirms it (see confirm_deposit). Nothing is credited on the user's action.
@@ -839,7 +883,12 @@ def create_deposit(
             logging.getLogger('affiliate').exception(
                 'ensure_deposit_attribution failed for user %s', user_id
             )
-    return {'transactionId': tx.id, 'status': 'pending', 'paymentProofUrl': tx.payment_proof_url}
+    return {
+        'transactionId': tx.id,
+        'status': 'pending',
+        'paymentProofUrl': tx.payment_proof_url,
+        **_fiat_fields(tx),
+    }
 
 
 def confirm_deposit(transaction_id: int, reference_number: str) -> dict:
@@ -977,8 +1026,14 @@ def _format_destination(payment_method: str, destination: dict | None) -> str:
 # Most a player may withdraw over UPI in one IST calendar day. Counts every UPI
 # withdrawal raised that day that was not turned down (pending, processing and
 # paid), so splitting a large payout into several requests does not get round it.
-UPI_DAILY_WITHDRAWAL_LIMIT = Decimal('5000')
-UPI_DAILY_LIMIT_MESSAGE = 'Only ₹5,000 is allowed per day on UPI withdrawals.'
+# The cap is in the platform currency (USDT); it comes from the platform_settings
+# key `upi_daily_withdrawal_limit`, else settings.UPI_DAILY_WITHDRAWAL_LIMIT.
+def _upi_daily_limit_message(cap: Decimal) -> str:
+    return (
+        f'Only {currency_lib.money(cap)} '
+        f'({currency_lib.fiat_money(currency_lib.to_fiat(cap))}) '
+        'is allowed per day on UPI withdrawals.'
+    )
 
 
 def _upi_withdrawn_today(user_id: int) -> Decimal:
@@ -1001,8 +1056,9 @@ def _upi_withdrawn_today(user_id: int) -> Decimal:
 
 
 def _check_upi_daily_limit(user_id: int, amount) -> None:
-    if _upi_withdrawn_today(user_id) + Decimal(str(amount)) > UPI_DAILY_WITHDRAWAL_LIMIT:
-        raise ValueError(UPI_DAILY_LIMIT_MESSAGE)
+    cap = currency_lib.limit('upi_daily_withdrawal_limit')
+    if _upi_withdrawn_today(user_id) + Decimal(str(amount)) > cap:
+        raise ValueError(_upi_daily_limit_message(cap))
 
 
 def create_withdrawal(
@@ -1049,10 +1105,14 @@ def create_withdrawal(
             'Insufficient withdrawable balance. Bonus funds must meet their '
             'wagering requirement before they can be withdrawn.'
         )
-    if amount < 500:
-        raise ValueError('Minimum withdrawal is ₹500')
+    minimum = currency_lib.limit('min_withdrawal')
+    if Decimal(str(amount)) < minimum:
+        raise ValueError(f'Minimum withdrawal is {currency_lib.money(minimum)}')
     if payment_method == 'upi':
         _check_upi_daily_limit(user_id, amount)
+    # UPI / bank payouts are paid in rupees: freeze the rate now so the admin
+    # pays exactly what the player was shown, whatever the rate does later.
+    fiat = currency_lib.fiat_snapshot(amount, _payment_method_type(payment_method))
 
     with tenant_atomic():
         # Re-check under the wallet row lock so two requests fired together
@@ -1066,9 +1126,11 @@ def create_withdrawal(
             user_id=user_id,
             type=Transaction.TxType.WITHDRAWAL,
             amount=Decimal(str(amount)),
+            currency=CURRENCY,
             status=Transaction.Status.PENDING,
             payment_method=payment_method,
             reference_number=reference,
+            **fiat,
         )
         # Place a HOLD only — the balance itself is untouched until an admin
         # approves. The hold is what stops the same money being staked or
@@ -1090,7 +1152,7 @@ def create_withdrawal(
 
     # The withdrawal now waits for the product admin to approve or reject it
     # (see approve_withdrawal / reject_withdrawal).
-    return {'transactionId': tx.id, 'status': 'pending'}
+    return {'transactionId': tx.id, 'status': 'pending', **_fiat_fields(tx)}
 
 
 def approve_withdrawal(transaction_id: int) -> dict:

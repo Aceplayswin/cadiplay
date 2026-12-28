@@ -120,7 +120,7 @@ export function RoundResultModal({ round, player, onClose, onSaved }) {
   if (value == null) {
     error = text ? 'Enter an amount with up to 2 decimal places' : null;
   } else if (result === 'lost' && value <= 0) {
-    error = 'A loss must be more than ₹0';
+    error = 'A loss must be more than 0 USDT';
   } else if (result === 'lost' && value > stake) {
     error = `A loss can't be more than the ${money(stake)} stake`;
   }

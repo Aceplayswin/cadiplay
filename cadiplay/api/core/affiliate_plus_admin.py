@@ -13,6 +13,7 @@ import logging
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from core import currency as currency_lib
 from core import affiliate_admin_services as admin_svc
 from core import affiliate_commission
 from core import affiliate_plus as plus
@@ -146,7 +147,7 @@ def reject_ledger_entry(entry_id: int, admin_id: int, reason: str) -> dict:
                            target=f'entry:{entry.id}',
                            after={'amount': f(entry.amount), 'reason': reason})
     notify(entry.affiliate_id, 'commission', 'Commission not approved',
-           f'{entry.get_entry_type_display()} of ₹{f(entry.amount):,.2f} for '
+           f'{entry.get_entry_type_display()} of {currency_lib.money(f(entry.amount))} for '
            f'{entry.period_start.isoformat()} was not approved. Reason: {reason}')
     return serialize_ledger_entry(entry)
 
@@ -186,8 +187,8 @@ def edit_ledger_amount(entry_id: int, admin_id: int, amount, reason: str) -> dic
             raise ValueError('That is already the amount.')
         entry.amount = new_amount
         entry.notes = (
-            f'{affiliate_commission.EDITED_NOTE_PREFIX} from ₹{f(old_amount):,.2f}'
-            f' to ₹{f(new_amount):,.2f}: {reason}'
+            f'{affiliate_commission.EDITED_NOTE_PREFIX} from {currency_lib.money(f(old_amount))}'
+            f' to {currency_lib.money(f(new_amount))}: {reason}'
         )[:255]
         entry.save(update_fields=['amount', 'notes', 'updated_at'])
 
@@ -198,7 +199,7 @@ def edit_ledger_amount(entry_id: int, admin_id: int, amount, reason: str) -> dic
                            after={'amount': f(new_amount), 'reason': reason})
     notify(entry.affiliate_id, 'commission', 'Commission adjusted',
            f'{entry.get_entry_type_display()} for {entry.period_start.isoformat()} was '
-           f'changed from ₹{f(old_amount):,.2f} to ₹{f(new_amount):,.2f}. Reason: {reason}')
+           f'changed from {currency_lib.money(f(old_amount))} to {currency_lib.money(f(new_amount))}. Reason: {reason}')
     return serialize_ledger_entry(entry)
 
 
@@ -280,7 +281,7 @@ def _bulk_status_change(admin_id: int, ids: list, action: str, reason=None) -> d
             if action == 'reject':
                 notify(affiliate_id, 'commission', 'Commission not approved',
                        f'{len(rows)} commission entr{"y" if len(rows) == 1 else "ies"} totalling '
-                       f'₹{total:,.2f} were not approved. Reason: {reason}')
+                       f'{currency_lib.money(total)} were not approved. Reason: {reason}')
     return {'action': action, 'succeeded_count': len(done_ids), 'failed_count': len(failed),
             'succeeded': done_ids[:200], 'failed': failed[:50]}
 

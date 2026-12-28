@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlparse
@@ -36,7 +37,19 @@ class ProviderConfigError(RuntimeError):
 
 
 class ProviderError(RuntimeError):
-    """Raised when the aggregator returns a non-success code or is unreachable."""
+    """Raised when the aggregator returns a non-success code or is unreachable.
+
+    ``code`` is the aggregator's own error code (as a string), when it sent one.
+    """
+
+    def __init__(self, message: str = '', code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+# The game's vendor line does not take the currency we launched in: 10013 not
+# supported, 10018 not supported by this line, 10020 not configured by the carrier.
+CURRENCY_UNSUPPORTED_CODES = frozenset({'10013', '10018', '10020'})
 
 
 @dataclass(frozen=True)
@@ -294,11 +307,31 @@ def decrypt_json(payload_b64: str, secret: str | None = None) -> dict:
     return json.loads(text)
 
 
+_DEFAULT_USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+)
+
 # --- Outbound: launch a game session ---
 
-def build_member_account(user_id: int | str, overrides: dict | None = None) -> str:
+# The aggregator binds a member account to the currency it first launched in, for
+# good (error 10011). So a player has one account per wire currency, told apart
+# by this suffix; all of them settle into the same wallet. INR has none: those
+# are the accounts opened before the platform moved to USDT.
+_MEMBER_CURRENCY_SUFFIXES = {'USDT': 'usdt', 'USD': 'usd'}
+_SUFFIXED_USER_ID = re.compile(
+    rf'(\d+)(?:{"|".join(_MEMBER_CURRENCY_SUFFIXES.values())})'
+)
+
+
+def build_member_account(
+    user_id: int | str, overrides: dict | None = None, currency_code: str | None = None,
+) -> str:
     """Namespace our internal user id into the aggregator member_account."""
-    return f'{get_config(overrides).player_prefix}{user_id}'
+    cfg = get_config(overrides)
+    currency = (currency_code or cfg.currency_code or '').strip().upper()
+    suffix = _MEMBER_CURRENCY_SUFFIXES.get(currency, '')
+    return f'{cfg.player_prefix}{user_id}{suffix}'
 
 
 def _matched_prefix(member_account: str, candidates) -> str | None:
@@ -321,7 +354,9 @@ def strip_member_account(member_account: str, extra_prefixes: tuple = ()) -> str
         demo_overrides()['player_prefix'],
     ]
     prefix = _matched_prefix(member_account, candidates)
-    return member_account[len(prefix):] if prefix else member_account
+    user_id = member_account[len(prefix):] if prefix else member_account
+    suffixed = _SUFFIXED_USER_ID.fullmatch(user_id)
+    return suffixed.group(1) if suffixed else user_id
 
 
 def is_demo_callback(
@@ -380,7 +415,7 @@ def request_launch_url(
     payload = {
         'agency_uid': cfg.agency_uid,
         'timestamp': timestamp,
-        'member_account': build_member_account(user_id, overrides),
+        'member_account': build_member_account(user_id, overrides, currency_code),
         'game_uid': game_uid,
         'credit_amount': str(credit_amount),
         'currency_code': currency_code or cfg.currency_code,
@@ -401,7 +436,15 @@ def request_launch_url(
             launch_url,
             json=envelope,
             timeout=cfg.http_timeout,
-            headers={'Content-Type': 'application/json'},
+            headers={
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                # The aggregator's nginx answers a bare "403 Forbidden" to some
+                # client signatures (the default python-requests User-Agent is a
+                # common WAF block). Send a normal browser one; GAME_HTTP_USER_AGENT
+                # overrides it.
+                'User-Agent': getattr(settings, 'GAME_HTTP_USER_AGENT', '') or _DEFAULT_USER_AGENT,
+            },
         )
     except requests.RequestException as exc:
         raise ProviderError(f'Aggregator unreachable at {launch_url}: {exc}') from exc
@@ -423,7 +466,8 @@ def request_launch_url(
 
         if data.get('code') not in (0, '0'):
             raise ProviderError(
-                f'Aggregator error code={data.get("code")} msg={data.get("msg", "")}'
+                f'Aggregator error code={data.get("code")} msg={data.get("msg", "")}',
+                code=str(data.get('code')),
             )
 
         launch_payload = data.get('payload')

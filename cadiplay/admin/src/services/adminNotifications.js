@@ -106,8 +106,9 @@ function methodLabel(method) {
 }
 
 function money(amount, currency) {
-  const n = Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
-  return !currency || currency === 'INR' ? `₹${n}` : `${currency} ${n}`;
+  const n = Number(amount || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  if (currency === 'INR') return `₹${n}`;
+  return `${n} ${currency || 'USDT'}`;
 }
 
 function playerText(player) {

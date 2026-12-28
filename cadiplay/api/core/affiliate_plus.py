@@ -40,7 +40,7 @@ from core.affiliate_services import (DEFAULT_PROGRAM_SETTINGS, ZERO,
                                      _available_balance, _descendant_ids, _dt_range,
                                      _iso, _range_bounds, audit, commission_rate_for,
                                      cpa_amount_for, f, get_program_settings,
-                                     get_reports, inr, min_deposit_for,
+                                     get_reports, money_label, min_deposit_for,
                                      min_redeposits_for, money, notify,
                                      override_rate_for, payout_threshold_for,
                                      qualification_period_for,
@@ -48,6 +48,7 @@ from core.affiliate_services import (DEFAULT_PROGRAM_SETTINGS, ZERO,
                                      signed_up_between)
 from core.models import GameRound, Transaction, User, UserBonus
 from tenants.state import tenant_atomic
+from core.currency import CURRENCY
 
 logger = logging.getLogger('affiliate')
 
@@ -695,16 +696,16 @@ def _deal_terms_text(deal: dict) -> list[str]:
         )
     if ctype in ('cpa', 'hybrid'):
         floor = deal['cpa_min_first_deposit']
-        text = f"You earn a one-off {inr(deal['cpa_amount'])} for each new depositing player"
+        text = f"You earn a one-off {money_label(deal['cpa_amount'])} for each new depositing player"
         if floor > 0:
-            text += f" whose first deposit is at least {inr(floor)}"
+            text += f" whose first deposit is at least {money_label(floor)}"
         if ctype == 'hybrid' and deal['hybrid_cpa_days']:
             text += f", if they first deposit within {deal['hybrid_cpa_days']} days of signing up"
         lines.append(text + '.')
     if deal['qualification_required']:
         limit = deal['min_redeposits']
         if deal['min_deposit'] > 0:
-            rule = f"their deposits add up to at least {inr(deal['min_deposit'])}"
+            rule = f"their deposits add up to at least {money_label(deal['min_deposit'])}"
             if limit > 0:
                 rule += f" within their first {limit} deposit{'' if limit == 1 else 's'}"
         else:
@@ -717,7 +718,7 @@ def _deal_terms_text(deal: dict) -> list[str]:
         )
     lines.append(
         f"Commission is held as pending until it is settled. {deal['settlement_description']} "
-        f"You can withdraw approved commission once it reaches {inr(deal['payout_threshold'])}."
+        f"You can withdraw approved commission once it reaches {money_label(deal['payout_threshold'])}."
     )
     if deal['override_rate'] and deal['has_parent']:
         lines.append(f"Your sponsor receives {deal['override_rate']:g}% of your commission "
@@ -784,7 +785,7 @@ def get_overview(affiliate: Affiliate) -> dict:
         'ngr_costs': _ngr_costs(settings),
         'cookie_window_days': int(settings.get('cookie_window_days') or 30),
         'settlement': 'daily',
-        'currency': affiliate.currency or settings.get('currency') or 'INR',
+        'currency': affiliate.currency or settings.get('currency') or CURRENCY,
         'status': affiliate.status,
     }
     settlement = settlement_info(extra.get('settlement_cycle') or 'default', settings,
@@ -1453,7 +1454,7 @@ def referral_detail(affiliate: Affiliate, referral_id: int) -> dict:
     for entry in entries[:5]:
         activity.append({
             'type': 'commission',
-            'text': f'{entry.get_entry_type_display()} of {inr(entry.amount)}',
+            'text': f'{entry.get_entry_type_display()} of {money_label(entry.amount)}',
             'at': _iso(entry.created_at),
         })
     activity.sort(key=lambda e: e['at'] or '', reverse=True)

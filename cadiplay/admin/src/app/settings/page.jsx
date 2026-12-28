@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
 import { RolesPanel, SettingsTabs, UsersPanel } from '@/components/admin/AccessControl';
+import { CurrencyPanel } from '@/components/admin/CurrencySettings';
 import { DemoPanel } from '@/components/admin/DemoSettings';
 import { canView } from '@/components/admin/access';
 import { AdminShell, EmptyState, useAdminData } from '@/components/admin/AdminShell';
@@ -10,6 +11,7 @@ import { AdminShell, EmptyState, useAdminData } from '@/components/admin/AdminSh
 const TAB_COPY = {
   users: ['Settings', 'Console users and the roles assigned to them'],
   roles: ['Settings', 'What each role is allowed to see and do'],
+  currency: ['Settings', 'USDT, the rupee rate for UPI / bank, and cashier limits'],
   demo: ['Settings', 'The demo environment: its database, totals and maintenance'],
 };
 
@@ -19,9 +21,10 @@ export default function AdminSettingsPage() {
   const showAccess = canView(access, 'access');
   const showDemo = canView(access, 'demo');
 
-  // `?tab=demo` deep-links; a role with only demo access lands there.
+  // `?tab=demo` / `?tab=currency` deep-link; a role with only demo access lands there.
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('tab') === 'demo') setTab('demo');
+    const wanted = new URLSearchParams(window.location.search).get('tab');
+    if (wanted === 'demo' || wanted === 'currency') setTab(wanted);
   }, []);
   useEffect(() => {
     if (access && !showAccess && showDemo) setTab('demo');
@@ -42,6 +45,7 @@ export default function AdminSettingsPage() {
           <SettingsTabs tab={tab} onChange={switchTab} showAccess={showAccess} showDemo={showDemo} />
           {allowed && tab === 'users' && <UsersPanel />}
           {allowed && tab === 'roles' && <RolesPanel />}
+          {allowed && tab === 'currency' && <CurrencyPanel />}
           {allowed && tab === 'demo' && <DemoPanel />}
         </>
       ) : !loading ? (

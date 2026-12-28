@@ -282,9 +282,9 @@ function CoinStackArt() {
     <svg viewBox="0 0 120 120" fill="none">
       {[0, 1, 2, 3, 4].map((i) => coin(22, 98 - i * 11, 50, `a${i}`))}
       {[0, 1, 2].map((i) => coin(70, 104 - i * 11, 38, `b${i}`))}
-      <text x="47" y="56" textAnchor="middle" fontSize="11" fontWeight="700" fill="currentColor" fillOpacity="0.9">₹</text>
+      <text x="47" y="56" textAnchor="middle" fontSize="11" fontWeight="700" fill="currentColor" fillOpacity="0.9">₮</text>
       <circle cx="98" cy="30" r="13" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeOpacity="0.6" strokeWidth="2" />
-      <text x="98" y="35" textAnchor="middle" fontSize="13" fontWeight="700" fill="currentColor" fillOpacity="0.9">₹</text>
+      <text x="98" y="35" textAnchor="middle" fontSize="13" fontWeight="700" fill="currentColor" fillOpacity="0.9">₮</text>
       <path d="M98 50v10m-5-5l5 5 5-5" stroke="currentColor" strokeOpacity="0.5" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
@@ -294,7 +294,7 @@ function PayoutArt() {
   const coin = (cx, cy, r, o) => (
     <g>
       <circle cx={cx} cy={cy} r={r} fill="currentColor" fillOpacity={o * 0.25} stroke="currentColor" strokeOpacity={o} strokeWidth="2" />
-      <text x={cx} y={cy + r * 0.38} textAnchor="middle" fontSize={r * 1.05} fontWeight="700" fill="currentColor" fillOpacity={o}>₹</text>
+      <text x={cx} y={cy + r * 0.38} textAnchor="middle" fontSize={r * 1.05} fontWeight="700" fill="currentColor" fillOpacity={o}>₮</text>
     </g>
   );
   return (

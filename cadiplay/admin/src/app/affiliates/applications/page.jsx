@@ -295,7 +295,7 @@ export default function AffiliateApplicationsPage() {
                 )}
 
                 {terms.commissionType !== 'revenue_share' && (
-                  <Field label="CPA amount (₹)">
+                  <Field label="CPA amount (USDT)">
                     <Input
                       type="number"
                       min="0"
@@ -336,7 +336,7 @@ export default function AffiliateApplicationsPage() {
               </div>
 
               <div className="grid gap-4 sm:grid-cols-3">
-                <Field label="Minimum deposit (₹)">
+                <Field label="Minimum deposit (USDT)">
                   <Input
                     type="number"
                     min="0"

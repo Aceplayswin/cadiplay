@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+# Amount thresholds are in the platform currency (USDT; 1 USDT ≈ ₹100, so these
+# match the old ₹50,000 / ₹20,000 lines).
+HIGH_AMOUNT = 500
+ELEVATED_AMOUNT = 200
+
 
 def fraud_score(
     *,
@@ -24,10 +29,10 @@ def fraud_score(
     if same_ip_accounts > 2:
         score += min(same_ip_accounts * 8, 30)
         factors.append(f'Shared IP with {same_ip_accounts} accounts')
-    if amount > 50000:
+    if amount > HIGH_AMOUNT:
         score += 20
         factors.append('High transaction amount')
-    elif amount > 20000:
+    elif amount > ELEVATED_AMOUNT:
         score += 10
     if not wagering_complete:
         score += 20
@@ -88,11 +93,11 @@ def welcome_call(
 def chat_respond(*, message: str, language: str = 'en', brand: str = 'our platform') -> dict:
     lower = message.lower()
     if 'deposit' in lower:
-        reply = 'To deposit, go to Wallet > Deposit. UPI is instant. Min ₹100.'
+        reply = 'To deposit, go to Wallet > Deposit. UPI is instant. Amounts are in USDT; UPI and bank are paid in rupees at the rate shown.'
     elif 'withdraw' in lower:
         reply = 'Withdrawals process in 2-24 hours.'
     elif 'bonus' in lower:
-        reply = 'Your welcome bonus of ₹100 is in your bonus wallet. Wagering is 35x.'
+        reply = 'Your welcome bonus is in your bonus wallet. Wagering is 35x.'
     else:
         reply = f"I'm your {brand} assistant. How can I help you today?"
     return {'reply': reply, 'language': language}

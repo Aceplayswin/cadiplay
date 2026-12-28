@@ -7,7 +7,7 @@ import { Modal } from '../../../../components/ui/Modal';
 import { useAffiliateData } from '../../../../hooks/useAffiliateData';
 import { DataState } from '../../../../components/ui/DataState';
 import { Pagination } from '../../../../components/ui/Pagination';
-import { fmtDateShort, inr, label } from '../../../../lib/format';
+import { fiatInr, fmtDateShort, inr, label } from '../../../../lib/format';
 import { toast } from '../../../../lib/toast';
 import RequestPayoutModal from './_components/RequestPayoutModal';
 import ManageMethodsModal from './_components/ManageMethodsModal';
@@ -305,7 +305,15 @@ export default function PayoutsPage() {
               {filteredHistory.map((entry) => (
                 <tr key={entry.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
                   <td className="p-4 font-mono font-bold text-slate-400 dark:text-slate-500">#{entry.id}</td>
-                  <td className="p-4 font-black font-display text-slate-900 dark:text-slate-100">{inr(entry.amount)}</td>
+                  <td className="p-4 font-black font-display text-slate-900 dark:text-slate-100">
+                    {inr(entry.amount)}
+                    {entry.fiat_amount != null ? (
+                      <span className="block text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        {fiatInr(entry.fiat_amount)}
+                        {entry.exchange_rate ? ` @ ₹${Number(entry.exchange_rate)}` : ''}
+                      </span>
+                    ) : null}
+                  </td>
                   <td className="p-4 text-slate-600 dark:text-slate-300 font-semibold">
                     {entry.method_label}
                     {entry.reference && (

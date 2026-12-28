@@ -30,7 +30,7 @@ from core.affiliate_plus import (adjustment_credit_aggregates, round_aggregates,
                                  txn_aggregates)
 from core.affiliate_services import (ZERO, _attach_player_identity, _dt_range, _iso,
                                      _range_bounds, audit,
-                                     f, get_program_settings, inr, money,
+                                     f, get_program_settings, money_label, money,
                                      notify, save_program_settings,
                                      serialize_affiliate, serialize_kyc_document,
                                      serialize_ledger_entry, serialize_payout,
@@ -684,27 +684,27 @@ def commission_eligibility(affiliate: Affiliate, settings: dict) -> dict:
         {'key': 'players', 'label': 'Players qualified', 'ok': len(qualified) > 0,
          'detail': qual_text()},
         {'key': 'earned', 'label': 'Commission earned', 'ok': earned > 0,
-         'detail': f'{inr(earned)} earned in total.' if earned > 0
+         'detail': f'{money_label(earned)} earned in total.' if earned > 0
                    else 'No commission has been calculated yet.'},
         {'key': 'fraud', 'label': 'No open fraud flags', 'ok': blocked == 0 and not affiliate_flagged,
          'detail': (
              f'Open high-risk flag on this affiliate — all pending commission'
-             f'{f" ({inr(blocked)})" if blocked else ""} is held until it is cleared in Fraud/Audit.'
+             f'{f" ({money_label(blocked)})" if blocked else ""} is held until it is cleared in Fraud/Audit.'
              if affiliate_flagged else
-             f'{inr(blocked)} held until the player flags are cleared in Fraud/Audit.'
+             f'{money_label(blocked)} held until the player flags are cleared in Fraud/Audit.'
              if blocked > 0 else 'Nothing is held for review.')},
         {'key': 'hold', 'label': 'Settlement period passed', 'ok': available + paid > 0 or overdue > 0,
          'detail': (
              'Nothing to settle yet.' if earned == 0 else
              ' '.join(filter(None, [
-                 f'{inr(available + paid)} has cleared.' if available + paid else '',
-                 f'{inr(overdue)} is due and is approved at the next daily run.' if overdue else '',
-                 f'{inr(waiting)} still inside the settlement period.' if waiting else '',
+                 f'{money_label(available + paid)} has cleared.' if available + paid else '',
+                 f'{money_label(overdue)} is due and is approved at the next daily run.' if overdue else '',
+                 f'{money_label(waiting)} still inside the settlement period.' if waiting else '',
              ])))},
-        {'key': 'threshold', 'label': f'Payout threshold reached ({inr(threshold)})',
+        {'key': 'threshold', 'label': f'Payout threshold reached ({money_label(threshold)})',
          'ok': available >= threshold and available > 0,
-         'detail': (f'{inr(available)} available — {inr(max(threshold - available, ZERO))} short.'
-                    if available < threshold else f'{inr(available)} available to withdraw.')},
+         'detail': (f'{money_label(available)} available — {money_label(max(threshold - available, ZERO))} short.'
+                    if available < threshold else f'{money_label(available)} available to withdraw.')},
         {'key': 'method', 'label': 'Payout method registered', 'ok': has_method,
          'detail': 'The affiliate must add a payout method.' if not has_method
                    else ('A payout is already in progress.' if open_payout else 'Ready.')},
@@ -713,14 +713,14 @@ def commission_eligibility(affiliate: Affiliate, settings: dict) -> dict:
     if not active:
         verdict, headline = 'blocked', 'Not eligible — account is not active'
     elif available >= threshold and available > 0 and has_method:
-        verdict, headline = 'eligible', f'Eligible — {inr(available)} can be withdrawn now'
+        verdict, headline = 'eligible', f'Eligible — {money_label(available)} can be withdrawn now'
     elif earned == 0:
         verdict, headline = 'not_yet', ('Not eligible yet — no player has qualified'
                                         if gated and not qualified
                                         else 'Not eligible yet — no commission earned')
     else:
         verdict = 'pending'
-        headline = f'Not eligible yet — {inr(waiting + overdue + blocked)} pending'
+        headline = f'Not eligible yet — {money_label(waiting + overdue + blocked)} pending'
 
     return {
         'verdict': verdict,
@@ -920,7 +920,7 @@ def delete_affiliate(affiliate_id: int, admin_id: int) -> dict:
     ).aggregate(total=Sum('amount'))['total'] or ZERO
     if outstanding > ZERO:
         raise ValueError(
-            f'This affiliate still has {inr(outstanding)} of unpaid commission. '
+            f'This affiliate still has {money_label(outstanding)} of unpaid commission. '
             'Pay it out or claw it back before deleting.'
         )
     if Affiliate.objects.filter(parent_id=affiliate.id).exists():
@@ -1075,7 +1075,7 @@ def approve_payout(payout_id: int, admin_id: int) -> dict:
     _staff_audit(payout.affiliate_id, admin_id, 'payout.approved',
                  target=f'payout:{payout.id}', after={'amount': f(payout.amount)})
     notify(payout.affiliate_id, 'payout', 'Payout approved',
-           f'Your payout of {inr(payout.amount)} has been approved and is being sent.')
+           f'Your payout of {money_label(payout.amount)} has been approved and is being sent.')
     return serialize_payout(payout)
 
 
@@ -1116,7 +1116,7 @@ def mark_payout_paid(payout_id: int, admin_id: int, reference: str) -> dict:
                  target=f'payout:{payout.id}',
                  after={'amount': f(payout.amount), 'reference': reference})
     notify(payout.affiliate_id, 'payout', 'Payout sent',
-           f'{inr(payout.amount)} has been sent. Reference: {reference}.')
+           f'{money_label(payout.amount)} has been sent. Reference: {reference}.')
     return serialize_payout(payout)
 
 
@@ -1253,7 +1253,7 @@ def clawback_ledger_entry(entry_id: int, admin_id: int, reason: str) -> dict:
                  target=f'entry:{entry.id}',
                  after={'amount': f(entry.amount), 'reason': reason})
     notify(entry.affiliate_id, 'commission', 'Commission reversed',
-           f'{inr(entry.amount)} was reversed. Reason: {reason}')
+           f'{money_label(entry.amount)} was reversed. Reason: {reason}')
     return serialize_ledger_entry(entry)
 
 

@@ -421,7 +421,8 @@ def wallet_deposit(request):
             request.auth.sub,
             float(body['amount']),
             body['paymentMethod'],
-            body.get('currency', 'INR'),
+            # Ignored: every amount is in the platform currency (USDT).
+            body.get('currency'),
             # Optional UTR / reference the user pastes from their payment app.
             reference_number=(body.get('referenceNumber') or body.get('reference_number')),
             # Screenshot the player uploaded first (see wallet_deposit_proof).
@@ -550,6 +551,10 @@ def wallet_transactions(request):
             'type': t.type,
             'amount': float(t.amount),
             'currency': t.currency,
+            # Rupees paid / received on a UPI or bank request (None otherwise).
+            'fiat_amount': float(t.fiat_amount) if t.fiat_amount is not None else None,
+            'fiat_currency': t.fiat_currency,
+            'exchange_rate': float(t.exchange_rate) if t.exchange_rate is not None else None,
             'status': t.status,
             'payment_method': t.payment_method,
             'reference_number': t.reference_number,
@@ -711,6 +716,19 @@ def deposit_methods(request):
         if is_missing_column_error(e):
             return schema_error_response(503)
         raise
+
+
+# --- Currency (public) ---
+@require_http_methods(['GET'])
+def currency_config(request):
+    """Platform currency, the USDT→INR rate for UPI/bank, and cashier limits.
+
+    Keyless: the deposit and withdraw pages, and every console, read it to label
+    amounts and to show the rupee figure before the player submits.
+    """
+    from core import currency as currency_lib
+
+    return JsonResponse(currency_lib.public_config())
 
 
 # --- Banners (public home-page hero carousel) ---
@@ -1603,6 +1621,27 @@ def admin_settings_update(request, setting_key):
         return JsonResponse(admin_services.update_platform_setting(setting_key, body['value']))
     except (KeyError, json.JSONDecodeError) as e:
         return _error_response(e)
+
+
+@csrf_exempt
+@require_auth(['admin'])
+@require_http_methods(['GET', 'PUT'])
+def admin_currency(request):
+    """Platform currency, the USDT→INR rate and cashier limits (Settings → Currency).
+
+    PUT takes any of rate, minDeposit, minWithdrawal, upiDailyWithdrawalLimit and
+    quickAmounts. A new rate applies to UPI / bank requests raised from then on.
+    """
+    from core import currency as currency_lib
+
+    if request.method == 'GET':
+        return JsonResponse(currency_lib.public_config())
+    try:
+        return JsonResponse(currency_lib.save_config(_json_body(request)))
+    except json.JSONDecodeError as e:
+        return _error_response(e)
+    except ValueError as e:
+        return JsonResponse({'error': str(e)}, status=400)
 
 
 @csrf_exempt

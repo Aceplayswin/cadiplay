@@ -8,7 +8,7 @@ import { Modal } from '../../../../../components/ui/Modal';
 import { fmtDate, inr, num } from '../../../../../lib/format';
 import { fmtRange } from '../../../_components/DashboardSection';
 
-/** Rupees with the minus sign in front of the symbol: −₹500, not ₹-500. */
+/** Money with the minus sign in front: −5 USDT, not -5 USDT inside the number. */
 function money(value) {
   const n = Number(value || 0);
   return n < 0 ? `−${inr(-n)}` : inr(n);
